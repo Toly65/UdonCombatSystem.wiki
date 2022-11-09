@@ -1,4 +1,3 @@
-# guns
 ### video tutorials
 * [SparkyRiver's](https://www.youtube.com/watch?v=lrTGZMADlvo&t)
 * [Zenshiro's](https://www.youtube.com/watch?v=SIDEkL55bC8&t)
