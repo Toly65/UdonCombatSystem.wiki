@@ -15,9 +15,7 @@
 ## Setup
 
 ### video tutorial
-<a href="http://www.youtube.com/watch?feature=player_embedded&v=lrTGZMADlvo&t
-" target="_blank"><img src="http://img.youtube.com/vi/lrTGZMADlvo&t/0.jpg" 
-alt="Tutorial Video" width="240" height="180" border="10" /></a>
+[![Tutorial Video](https://img.youtube.com/vi/lrTGZMADlvo&t/0.jpg)](https://www.youtube.com/watch?v=lrTGZMADlvo&t)
 
 Relies on [Udon Stow System](https://github.com/Toly65/Udon-Stow-System)
 ### Combat System Setup
