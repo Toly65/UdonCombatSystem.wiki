@@ -32,9 +32,3 @@ For creators extending UCS or writing custom guns, hitboxes, or effects:
 - [Script Reference: Effects and Projectiles](Script-Reference-Effects-and-Projectiles) — `UCS_HitEffectsPool`, `UCS_HitEffectBase`, `UCS_ProjectileManager`.
 - [Script Reference: Death Handlers](Script-Reference-Death-Handlers) — `UCS_DeathHandlerBase`, `UCS_TeleportDeathHandler`, `UCS_LegacyRagdollDeathHandler`, `UCS_StationDeathHandler`.
 
-## External Tutorials
-
-* [SparkyRiver's tutorial](https://www.youtube.com/watch?v=lrTGZMADlvo&t)
-* [Zenshiro's tutorial](https://www.youtube.com/watch?v=SIDEkL55bC8&t)
-
-These community tutorials contain some inaccuracies with the current version of the package — this wiki is maintained by the creator and has the most accurate, up-to-date information.
