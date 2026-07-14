@@ -1,0 +1,449 @@
+# Script Reference: Guns
+
+> For developers extending the system, adding new gun types, or interfacing with UCS from other scripts.
+
+---
+
+## Class Hierarchy
+
+```
+UdonSharpBehaviour
+  └── UCS_BaseGun                  (feed-agnostic firing core: fire modes, raycast/projectile, audio, haptics, animation hooks)
+        └── UCS_MagFedGun          (detachable box-magazine feed model: MagazineSize, whole-mag reload)
+              ├── UCS_ArcadeGun    (stub — reload animation override only, not yet functional)
+              └── UCS_ComplexGun   (physical slide + mag socket, VR-physical reload)
+
+UdonSharpBehaviour
+  ├── UCS_SliderHandler            (VRCPhysBone-driven slide event source, drives animator params)
+  ├── UCS_PhysbonePoller           (polls/simulates PhysBone stretch, fires threshold events on the gun)
+  ├── UCS_MagSocket                (trigger-based mag insertion/ejection, lives in Guns/MagFed/Complex)
+  ├── UCS_TwoHandedManager         (two-handed grip: reparenting + look-at rotation)
+  ├── UCS_FrontGripScript          (secondary-grip pickup relay to UCS_TwoHandedManager)
+  └── UCS_PickupEventTransferer    (routes VRC_Pickup events to a target UdonBehaviour + UCS_TwoHandedManager)
+```
+
+Magazine-side scripts (`UCS_Mag`, `UCS_MagPool`, `UCS_MagBelt`, `UCS_MagBeltTrigger`, `UCS_MagPickup`, `UCS_AmmoInventory`) are documented in [Script Reference: Magazines](Script-Reference-Magazines).
+
+> **Correction vs. older docs:** `MagazineSize`, `refillAmmoOnDisable`, and `bulletInChamberAddsToMag` were previously documented as `UCS_BaseGun` fields. In the current source they live on **`UCS_MagFedGun`** (the class between `UCS_BaseGun` and `UCS_ArcadeGun`/`UCS_ComplexGun`). `UCS_BaseGun`'s own Inspector even guards against a null `MagazineSize`/`refillAmmoOnDisable`/`bulletInChamberAddsToMag` SerializedProperty, since feed-agnostic guns (tube-fed, revolver, break-action) that extend `UCS_BaseGun` directly don't have them.
+
+---
+
+## FireSelection Enum
+
+Defined in `UCS_BaseGun.cs`.
+
+| Value | Description |
+|---|---|
+| `Safe` | Trigger does nothing |
+| `Semi` | One shot per trigger pull |
+| `Auto` | Fires continuously while trigger is held |
+| `Burst` | Fires `BurstCount` shots then stops |
+
+---
+
+## Firing Pipeline
+
+### Hitscan (Raycast mode)
+
+```
+TriggerPull()
+  → checks (InfiniteAmmo || InfiniteMagazine || bulletChambered) && !isReloading
+  → ComplexGun additionally blocks firing while the slide is locked back or held
+  → switch FireMode:
+      Semi  → SendCustomNetworkEvent(All, "FireGun")   [rate-limited via CycleTime]
+      Auto  → SendCustomNetworkEvent(All, "StartAuto") → FireAuto() self-scheduling loop
+      Burst → SendCustomNetworkEvent(All, "FireBurst") → FireGun() × BurstCount, BurstDelay apart
+      Safe  → nothing
+
+FireGun()  [runs on ALL clients — invoked via network event]
+  → for each muzzle (MuzzlePoint, or all of MuzzlePoints if multipleBarrels):
+      if UseProjectiles: ProjectileManager.SpawnProjectile(pos, dir, ProjectileSpeed) [+ shotgun spread if shotgunMode]
+      else if Raycast:   BulletRaycast(muzzle)
+  → GunAnimator.SetBool("IsFiring"/"IsFiringLock", ...)
+  → FireSound.PlayOneShot(), MuzzleFlashParticleSystem.Play(), BulletEjectParticleSystem.Play()
+  → haptic feedback (local player only, via hapticFeedback fields)
+  → [owner only] ConsumeFiredRound() → CurrentAmmo--; if empty, SetChamberEmpty network event + optional AutoReload
+  → if FireMode == Burst: decrement burstShotsRemaining, re-schedule FireGun after BurstDelay while > 0
+```
+
+`BulletRaycast(muzzle)` fires two separate `Physics.Raycast` calls:
+
+1. Against `HitLayers` — applies an impulse (`ImpactForce`) to any hit `Rigidbody` (taking ownership of it for the firing player first) and, if the collider has a `UCS_Hitbox` component, calls:
+   ```csharp
+   hitbox.HitEvent((int)Damage, cachedPickupOwner != null ? cachedPickupOwner.playerId : -1, -1, (int)DamageType.Bullet);
+   ```
+   The attacker team ID argument is currently always passed as `-1` (unused/reserved) from `UCS_BaseGun` — team-aware damage is implemented on the receiving side by `UCS_PlayerHitbox` (see [Script Reference: Hitboxes and Health](Script-Reference-Hitboxes-and-Health)).
+2. Against `EffectLayers` — used purely to place hit decal (`HitEffectsPool`) and bullet spark (`BulletSparkPool`) effect instances at the impact point/normal. If this ray misses but the damage ray hit, the damage ray's hit point is used as a fallback for effect placement.
+
+### Projectile mode
+
+When `UseProjectiles` is enabled, `FireGun` calls `ProjectileManager.SpawnProjectile(position, direction, speed)` instead of raycasting for damage. If `Raycast` is also enabled it still fires the raycast for instant-hit damage — useful for tracer-style visuals with hitscan damage. If neither is enabled, nothing happens on fire but the animation/audio/haptics still play.
+
+### Auto fire loop
+
+```
+StartAuto() → isAutoFiring = true → (waits out cooldown if needed) → FireAuto()
+FireAuto()  → re-checks isAutoFiring/isReloading/ammo/cooldown each pass
+            → MarkFireCycleUsed(); FireGun(); SendCustomEventDelayedSeconds("FireAuto", CycleTime)
+StopAuto()  → isAutoFiring = false  (next FireAuto() call exits silently)
+```
+
+`StartAuto`/`StopAuto`/`FireBurst`/`FireGun` are all sent as network events (`NetworkEventTarget.All`) so every client's local copy of the gun fires and animates in lockstep.
+
+---
+
+## Networking Model
+
+- Guns use **Manual sync** (`BehaviourSyncMode.Manual`). Synced fields on `UCS_BaseGun`: `CurrentAmmo`, `isReloading`, `bulletChambered`. `UCS_ComplexGun` additionally syncs `syncedMagazineVisualVisible` and `syncedMagazineId`.
+- Firing, chamber state, and hit/impact effects propagate via `SendCustomNetworkEvent(All, ...)` rather than variable sync, so every client sees the same muzzle flash, sound, and animation without needing late-join catch-up for those transient events.
+- Ammo deduction only runs on the **owner** of the gun's ownership pickup (`GetOwnershipPickup()` / `IsPickupOwner()`). Non-owners follow chamber state via the `SetChamberLoaded`/`SetChamberEmpty` network events.
+- Ownership transfers to the local player automatically on pickup (`Pickup()` calls `Networking.SetOwner` if not already owner).
+
+---
+
+## Script Reference
+
+### UCS_BaseGun
+
+**File**: `Runtime/Scripts/Guns/Base/UCS_BaseGun.cs` | **Sync**: `Manual` | **Extended by**: `UCS_MagFedGun`
+
+Feed-agnostic firing core. Handles fire modes, raycast/projectile firing, audio, haptics, and animator hooks. Subclass this directly only for feed models UCS doesn't already provide (tube-fed, revolver, break-action); otherwise use `UCS_MagFedGun`.
+
+#### Inspector Fields
+
+**Muzzle Settings**
+
+| Field | Type | Description |
+|---|---|---|
+| `multipleBarrels` | bool | Fire from every transform in `MuzzlePoints` simultaneously instead of one `MuzzlePoint` |
+| `MuzzlePoints` | Transform[] | Used when `multipleBarrels` is true |
+| `MuzzlePoint` | Transform | Used when `multipleBarrels` is false |
+| `DesktopFaceFiring` | bool | On desktop, aim toward the player's head/camera direction rather than strict muzzle-forward |
+| `DesktopFaceRaycastAiming` | bool | On desktop, raycast from the camera toward what's under the crosshair and aim the shot there instead of just using head direction |
+
+**Fire Mode Settings**
+
+| Field | Type | Description |
+|---|---|---|
+| `FireMode` | FireSelection | `Safe`, `Semi`, `Auto`, or `Burst` |
+| `BurstCount` | int | Shots per burst (Burst mode only) |
+| `BurstDelay` | float | Seconds between burst shots |
+| `shotgunMode` | bool | Fire multiple pellets per shot (raycast damage pellet count is not separately implemented — shotgun spread applies to projectile mode; see source) |
+| `PelletsPerShot` | int | Number of pellets/projectiles when `shotgunMode` is true |
+
+**Raycast Settings**
+
+| Field | Type | Description |
+|---|---|---|
+| `Raycast` | bool | Enable hitscan bullet detection |
+| `Range` | float | Max raycast distance in meters |
+| `HitLayers` | LayerMask | Layers that register damage hits |
+| `EffectLayers` | LayerMask | Layers that spawn hit effects / sparks (separate ray from the damage ray) |
+| `Damage` | float | Damage value passed to `UCS_Hitbox.HitEvent` |
+| `ImpactForce` | float | Impulse applied to hit rigidbodies |
+| `HitEffectsPool` | UCS_HitEffectsPool | Pool for hit decal effects |
+| `BulletSparkPool` | UCS_HitEffectsPool | Pool for bullet spark effects |
+| `HitEffectOffset` | float | Surface-normal offset for placing the hit decal |
+| `BulletSparkOffset` | float | Surface-normal offset for placing the spark |
+
+**Projectile Settings**
+
+| Field | Type | Description |
+|---|---|---|
+| `UseProjectiles` | bool | Spawn physical projectile GameObjects on fire instead of/alongside raycasting |
+| `ProjectileManager` | UCS_ProjectileManager | Pool managing projectile instances |
+| `ProjectileSpeed` | float | Velocity applied to spawned projectiles |
+| `ProjectileSpreadAngle` | float | Max random spread angle in degrees (shotgun mode) |
+
+**Gun Settings**
+
+| Field | Type | Description |
+|---|---|---|
+| `RoundsPerMinute` | float | Determines `CycleTime = 60 / RPM`, computed in `Start()` |
+| `ReloadTime` | float | Total reload duration in seconds |
+| `InfiniteAmmo` | bool | Never consume ammo; always fire |
+| `InfiniteMagazine` | bool | No reload required; ammo isn't tracked (this flag lives on `UCS_BaseGun` even though it's a feed concept, because the firing path itself gates on it) |
+| `AutoReload` | bool | Automatically call `StartReload()` when ammo runs out |
+
+**Audio**
+
+| Field | Type | Description |
+|---|---|---|
+| `barrelAudioSource` | AudioSource | For fire and empty-fire sounds |
+| `magazineAudioSource` | AudioSource | For mag pull/insert sounds |
+| `firemechanicsAudioSource` | AudioSource | For slide sounds |
+| `FireSound` | AudioClip | Played on each shot |
+| `EmptyFireSound` | AudioClip | Played when the trigger is pulled with an empty chamber |
+| `magpullSound` | AudioClip | Played when pulling the magazine |
+| `maginsertSound` | AudioClip | Played when inserting the magazine |
+| `slideBackSound` | AudioClip | Played when the slide is pulled back |
+| `slideForwardSound` | AudioClip | Played when the slide goes forward |
+
+**Haptic Feedback**
+
+| Field | Type | Description |
+|---|---|---|
+| `hapticFeedback` | bool | Enable VR controller haptics on fire |
+| `hapticFeedbackDuration` | float | Duration in seconds |
+| `hapticFeedbackAmplitude` | float | Strength 0–1 |
+| `hapticFeedbackFrequency` | float | Frequency 0–1 |
+| `hapticFeedbackOnManualReload` | bool | Also trigger haptics during manual reload |
+
+**Animations & Particles**
+
+| Field | Type | Description |
+|---|---|---|
+| `GunAnimator` | Animator | Animator controller on the gun |
+| `CycleAnimation` | AnimationClip | Fire-cycle animation clip (base gun only; `UCS_ComplexGun` drives its animator via states instead, see below) |
+| `MuzzleFlashParticleSystem` | ParticleSystem | Plays on each shot |
+| `BulletEjectParticleSystem` | ParticleSystem | Ejects spent casing on fire |
+| `UnfiredBulletEjectParticleSystem` | ParticleSystem | Ejects an unfired round when the slide is cycled manually |
+
+Base gun animator parameters set directly by name: `IsFiring` (bool), `IsFiringLock` (bool — true on the last round).
+
+#### Public Methods
+
+| Method | Description |
+|---|---|
+| `TriggerPull()` | Call when the player presses fire. Routes to the correct fire mode. Virtual — `UCS_ComplexGun` overrides to block firing while the slide is held/locked. |
+| `TriggerRelease()` | Call when the player releases fire. Sends `StopAuto` if in Auto mode. |
+| `FireGun()` | Network event — fires one shot on all clients. |
+| `StartAuto()` / `StopAuto()` | Network events — begin/end the auto-fire loop. |
+| `FireBurst()` | Network event — resets burst counter and calls `FireGun()`. |
+| `StartReload()` | Begins the reload sequence (guards against double-reload); calls `ReloadGun()`. |
+| `CompleteReload()` | Virtual. Feed-agnostic default just clears `isReloading`/`needsReload` and re-syncs. Overridden per feed model. |
+| `ReloadGun()` | Virtual. Feed-agnostic default does nothing; feed subclasses drive the actual sequence. |
+| `SetChamberLoaded()` / `SetChamberEmpty()` | Network events — update `bulletChambered` and call `UpdateBulletVisibility`. |
+| `Pickup()` / `Drop()` | Virtual. Base implementation takes/clears network ownership. |
+| `GunDropped()` | Call on drop to force a `RequestSerialization()` (sync ammo/reload state on ownership change). |
+| `GetCachedPickupOwner()` | Public accessor for other systems (mag sockets, belt) to query the gun's current pickup owner. |
+
+#### Protected / Virtual Members
+
+| Member | Description |
+|---|---|
+| `CycleTime` | Seconds per shot, computed from `RoundsPerMinute` in `Start()`. |
+| `CurrentAmmo` | `[UdonSynced]` ammo count. |
+| `isReloading` | `[UdonSynced]` reload flag. |
+| `bulletChambered` | `[UdonSynced]` chamber state. |
+| `InitializeAmmoState()` | Virtual. Derives initial chamber state from `CurrentAmmo`. `UCS_MagFedGun` overrides to pre-fill `CurrentAmmo` from magazine capacity first. |
+| `ConsumeFiredRound()` | Virtual. Decrements `CurrentAmmo`, marks the chambered round fired, triggers `SetChamberEmpty` + resync when empty. |
+| `UpdateBulletVisibility(bool)` | Virtual, empty by default. Override to drive an animator bool for chamber visibility. |
+| `EjectChamberedRound()` | Removes the chambered round and decrements ammo without firing. |
+| `ConsumeChamberedRound()` | Ejects an unfired chambered round (plays `UnfiredBulletEjectParticleSystem`), decrements ammo. |
+| `ConsumeMagazineRound()` | Feeds a round from the magazine into the chamber without changing total ammo count (chamber + magazine are tracked as one `CurrentAmmo` total). |
+| `GetOwnershipPickup()` | Virtual, returns null by default. Override to return the `VRC_Pickup` whose owner should be treated as this gun's holder (`UCS_ComplexGun` returns `gunPickup`). |
+
+---
+
+### UCS_MagFedGun
+
+**File**: `Runtime/Scripts/Guns/MagFed/UCS_MagFedGun.cs` | **Inherits**: `UCS_BaseGun` | **Extended by**: `UCS_ArcadeGun`, `UCS_ComplexGun`
+
+Detachable box-magazine feed model. Sits between the feed-agnostic firing core and the concrete mag-fed guns. Reloading refills/swaps the whole magazine at once (as opposed to a tube-fed gun that would load rounds individually — not implemented here, but this is the extension point for it).
+
+| Field | Type | Description |
+|---|---|---|
+| `MagazineSize` | int | Rounds a full magazine holds, not counting the chamber |
+| `refillAmmoOnDisable` | bool | If true and not `InfiniteMagazine`, refills `CurrentAmmo` to max whenever the gun is disabled (e.g. dropped/despawned) |
+| `bulletInChamberAddsToMag` | bool | If true, `GetMaxAmmo()` returns `MagazineSize + 1` (the chambered round is extra capacity beyond the magazine) |
+
+| Method | Description |
+|---|---|
+| `GetMaxAmmo()` | Protected. Returns `MagazineSize + (bulletInChamberAddsToMag ? 1 : 0)`. |
+| `InitializeAmmoState()` | Override — pre-fills `CurrentAmmo` to max capacity if it wasn't already set, then calls the base implementation to derive chamber state. |
+| `InsertMagazine()` / `PullMagazine()` | Protected. Play the configured mag-insert/mag-pull sounds on `magazineAudioSource`. |
+| `CompleteReload()` | Override — for a non-infinite magazine, refills `CurrentAmmo` to max, sets chamber loaded/empty accordingly via network event, clears `isReloading`, takes ownership if needed, and resyncs. |
+| `ReloadGun()` | Override — plays the pull sound, then schedules `InsertMagazine` at `ReloadTime / 2` and `CompleteReload` at `ReloadTime`. This is the "instant swap" reload used by `UCS_ArcadeGun`; `UCS_ComplexGun` overrides `ReloadGun`/`CompleteReload` again to require the physical mag socket flow instead. |
+| `OnDisable()` | Unity lifecycle — applies `refillAmmoOnDisable`. |
+
+---
+
+### UCS_ArcadeGun
+
+**File**: `Runtime/Scripts/Guns/MagFed/Arcade/UCS_ArcadeGun.cs` | **Inherits**: `UCS_MagFedGun`
+
+> **Stub — not yet functional.** Per the package README this is meant to become a simpler pick-up-and-shoot gun with automatic (non-physical) reload. Currently it only adds a `reloadAnimation` field and plays it via `GunAnimator.Play()` before calling the base `ReloadGun()`. No dedicated prefab ships for it yet.
+
+| Field | Type | Description |
+|---|---|---|
+| `reloadAnimation` | AnimationClip | Animation played when `ReloadGun()` is called |
+
+---
+
+### UCS_ComplexGun
+
+**File**: `Runtime/Scripts/Guns/MagFed/Complex/UCS_ComplexGun.cs` | **Inherits**: `UCS_MagFedGun` | **Sync**: `Manual`
+
+Full VR-physical gun. Overrides the reload flow to require manual magazine insertion (via `UCS_MagSocket`) and slide cycling (via `UCS_SliderHandler`/`UCS_PhysbonePoller`), plus a desktop-friendly simulated equivalent. Spawns empty (`CurrentAmmo = 0`, unchambered) on `Start()` regardless of what `UCS_MagFedGun.InitializeAmmoState` would otherwise do, so every client begins from the same unloaded state.
+
+#### Additional Inspector Fields
+
+| Field | Type | Description |
+|---|---|---|
+| `reloadAnimation` | AnimationClip | Optional reload animation, played at the start of `ReloadGun()` |
+| `gunPickup` | VRC_Pickup | The pickup this gun's ownership tracks; auto-found via `GetComponent` if left null |
+| `desktopReloadCompatibility` | bool | Enables the desktop key-press reload path |
+| `desktopReloadKey` | KeyCode | Key that triggers desktop reload (default `Q`) |
+| `magSocket` | UCS_MagSocket | The socket that accepts/ejects magazines |
+| `slidePhysBone` | VRCPhysBone | The PhysBone on the slide |
+| `sliderHandler` | UCS_SliderHandler | Notified of slide position thresholds |
+| `desktopSlideAnimDuration` | float | Duration of the simulated slide pull/release used for desktop reload |
+| `magBelt` | UCS_MagBelt | Optional hip belt to source magazines from |
+| `requiredMagPool` | UCS_MagPool | Only mags from this pool (matching type ID) are accepted |
+| `desktopMagEjectDuration` | float | Delay before the fresh mag is inserted during desktop reload |
+| `magazineVisualRoot` | GameObject | Shown/hidden based on whether a mag is inserted |
+| `magazinePickupAnchor` | Transform | Where the magazine snaps when socketed in the gun |
+
+> **Correction vs. older docs:** a `prefillFromInventory` field / `GetPrefillFromInventory()` method were previously documented here. They do not exist in the current source — a code comment in `UCS_MagSocket.PreInsertMag()` explicitly notes *"the prefill-from-inventory concept has been removed"*; the socket always spawns a full magazine via `UCS_MagPool.AcquireFullMag()`. Use `UCS_AmmoInventory`/`UCS_MagBelt.OnMagPickedUpFromBelt` if you want inventory-gated ammo (see [Script Reference: Magazines](Script-Reference-Magazines)).
+
+#### Public Methods
+
+| Method | Description |
+|---|---|
+| `OnMagazineInserted(UCS_Mag)` | Called by `UCS_MagSocket` — adopts the mag's ammo count into `CurrentAmmo`; does **not** chamber a round (the next slide cycle does that). |
+| `TransferAmmoToMag(UCS_Mag)` | Copies `CurrentAmmo` into the mag and zeros the gun's count; also transfers physics ownership of the mag pickup. Called on ejection. |
+| `DumpMagazine()` | Immediately clears the magazine-inserted flag, hides the visual, and zeros ammo. |
+| `SetMagazineInserted(bool)` / `SetMagazineVisualVisible(bool)` | Update and (for the visible flag) sync internal magazine state. |
+| `GetInsertedMagId()` / `SetInsertedMagId(int)` | Synced ID of the currently socketed mag, used to resolve/reattach state across clients. |
+| `OnEjectionThresholdCrossed()` | Called by `UCS_PhysbonePoller` — ejects the chambered round (plays fired/unfired eject particle depending on `bulletInChamberWasFired`). |
+| `OnSlidePulledBack()` | Called when the slide reaches full rear — handles slide-lock-back logic and sounds. |
+| `OnSlideForward()` | Called when the slide reaches forward — plays the slide-forward sound if the player pulled it. |
+| `OnSlideInsertionThesholdCrossed()` | Chambers the next round (`ConsumeMagazineRound()`) if a magazine is present and the chamber is empty. |
+| `OnSlideReleasePressed()` | Releases a locked-back slide (e.g. from a bolt-release interaction). |
+| `GetAcceptedMagTypeId()` / `GetRequiredMagPool()` / `GetMagazinePickupAnchor()` | Accessors used by `UCS_MagSocket`/`UCS_MagBelt`. |
+| `PerformDesktopReload()`, `DesktopPerformMagSwap()`, `DesktopFinishSlideRack()` | Desktop-only simulated reload sequence, triggered by `desktopReloadKey`. |
+
+#### Animator Parameters
+
+In addition to the base gun parameters (`IsFiring`, `IsFiringLock`):
+
+| Parameter | Type | Description |
+|---|---|---|
+| `BulletVisible` | bool | Whether a round is visible in the chamber |
+| `SlideStretch` | float | Current PhysBone stretch (0–1), set by `UCS_PhysbonePoller` |
+| `SlideLocked` | bool | True when the slide is locked back |
+
+The gun also expects a `FireCycleLayer` animator layer with states `FireIdle`, `FireCycle`, `FireCycleLock` for the fire-cycle visuals.
+
+---
+
+### UCS_SliderHandler
+
+**File**: `Runtime/Scripts/Guns/MagFed/Complex/UCS_SliderHandler.cs` | **Sync**: `None`
+
+Thin wrapper around the slide's `VRCPhysBone` that exposes `OnPhysBoneGrabbed`/`OnPhysBoneReleased` VRChat callbacks, drives the `SlideLocked` animator bool, and provides programmatic simulation entry points (`SimulatePullBack`, `SimulateRelease`) used by the desktop reload flow. Delegates the actual per-frame stretch polling and threshold detection to a child `UCS_PhysbonePoller`.
+
+| Field | Type | Description |
+|---|---|---|
+| `physBone` | VRCPhysBone | The slide's PhysBone |
+| `gunAnimator` | Animator | The gun's animator |
+| `complexGun` | UCS_ComplexGun | The gun to notify |
+| `physbonePoller` | UCS_PhysbonePoller | Auto-found in children if left null |
+| `simDuration` | float | Default duration for `SimulatePullBack()`/`SimulateRelease()` overloads with no explicit duration |
+| `ejectionThreshold` | float | Stretch at which the spent casing is ejected (default 0.35) |
+| `fullRearThreshold` | float | Stretch at which "fully back" is triggered (default 0.95) |
+
+| Method | Description |
+|---|---|
+| `LockSlideBack()` / `ReleaseSlide()` | Set/clear the `SlideLocked` animator bool. |
+| `SimulatePullBack([duration])` / `SimulateRelease([duration])` | Drives the poller to smoothly animate stretch to full-rear or to 0 over the given duration (used for desktop reload). |
+| `OnGunDropped()` | Cancels any in-progress simulation on drop. |
+| `SetOwnerDesktopMode()` / `SetOwnerVrMode()` | Switch the poller between reading the real PhysBone (VR) and running simulated stretch (desktop). |
+
+---
+
+### UCS_PhysbonePoller
+
+**File**: `Runtime/Scripts/Guns/MagFed/Complex/UCS_PhysbonePoller.cs` | **Sync**: `None`
+
+Per-frame driver that reads (VR) or simulates (desktop) the slide PhysBone's `Stretch` value, writes it to the `SlideStretch` animator parameter, and calls the appropriate `UCS_ComplexGun` threshold methods as the value crosses `ejectionThreshold` and `fullRearThreshold` in either direction. Deactivates itself (`gameObject.SetActive(false)`) when idle at rest to save Update() cost, and is reactivated automatically via `HandlePhysBoneGrabbed()`/`BeginSimulation()`.
+
+| Method | Description |
+|---|---|
+| `BeginSimulation(targetStretch, duration, resetThresholds)` | Starts a smoothed simulated stretch animation toward `targetStretch`. |
+| `SetOwnerDesktopMode()` / `SetOwnerVrMode()` | Switch between simulated and real PhysBone-driven stretch. |
+| `HandlePhysBoneGrabbed()` / `HandlePhysBoneReleased()` | Called by `UCS_SliderHandler`'s PhysBone callbacks. |
+| `OnGunDropped()` | Stops any active simulation and resets to VR/PhysBone mode. |
+
+---
+
+### UCS_MagSocket
+
+**File**: `Runtime/Scripts/Guns/MagFed/Complex/UCS_MagSocket.cs` | **Sync**: `None`
+
+Trigger-volume component handling physical magazine insertion and ejection for `UCS_ComplexGun`. Detects nearby held magazines via `OnTriggerEnter` (desktop physical insertion can be disabled since desktop users go through the simulated reload flow instead).
+
+| Field | Type | Description |
+|---|---|---|
+| `gun` | UCS_ComplexGun | The gun that owns this socket |
+| `magBelt` | UCS_MagBelt | Optional belt to configure on gun pickup |
+| `magazineVisualObject` | GameObject | Additional visual shown when a mag is present |
+| `vrReinsertLockSeconds` | float | Brief cooldown after a VR player pulls a mag out, before that same mag can be immediately reinserted (avoids accidental re-triggering) |
+| `disableDesktopPhysicalInsertion` | bool | If true, desktop players never trigger physical insertion via collider overlap (they use the simulated reload key instead) |
+
+| Method | Description |
+|---|---|
+| `InsertMag(UCS_Mag)` | Inserts a magazine — ejects any existing one first, snaps to anchor, notifies the gun. |
+| `EjectMag()` | Ejects the current magazine — transfers ammo back to the mag, re-enables its physics. |
+| `HasCurrentMag()` | Returns true if a magazine is currently socketed. |
+| `ReloadMag()` / `ReloadMagDelayed(delay)` | Eject then (after an optional delay) pre-insert a fresh magazine from the required pool. |
+| `RefreshSocketedMagFromGunState()` | Reconciles local socket state with the gun's synced `GetInsertedMagId()`, resolving the actual `UCS_Mag` instance via the pool when needed (handles late joiners / ownership handoff). |
+| `TryReattachSocketedMag()` | Called on pickup — re-establishes the socket/mag relationship if ownership transferred without `InsertMag` running locally. |
+| `ClearSocketForSpawner()` | Explicit reset for external systems (e.g. a gun rack/spawner) — unlike `OnEnable`, this always clears any socketed mag. |
+| `SetSocketedMagGunHeld(bool)` | Propagates gun-held state to the socketed mag's pickup, controlling whether it can be grabbed. |
+
+---
+
+### UCS_TwoHandedManager
+
+**File**: `Runtime/Scripts/Guns/Base/UCS_TwoHandedManager.cs` | **Sync**: `None`
+
+Manages two-handed grip state and a look-at rotation for the gun's visual root. See [Gun Setup — Two-handed setup](Gun-Setup#two-handed-setup-m4--rifles) for the practical wiring.
+
+| Field | Type | Description |
+|---|---|---|
+| `primaryGripPickup` / `secondaryGripPickup` | VRC_Pickup | The two hand grips |
+| `primaryGripPoint` | Transform | Local marker for where the primary hand should sit |
+| `gunVisual` | Transform | The visual root reparented between grips at runtime |
+| `frontGripPoint` | Transform | Local marker for the front grip on the gun mesh |
+| `rotationRange` | Vector2 | Max pitch/yaw (degrees) the visual can rotate to track the off-hand |
+| `followSpeed` | float | `SmoothDamp` time constant for the look-at rotation |
+
+| Method | Description |
+|---|---|
+| `PrimaryPickup()` / `PrimaryDrop()` | Called (typically via `UCS_PickupEventTransferer`) when the main-hand grip is picked up/dropped. |
+| `SecondaryPickup()` / `SecondaryDrop()` | Called (via `UCS_FrontGripScript`) when the off-hand grip is picked up/dropped. |
+
+Internally, when only the secondary grip is held it reparents the primary grip onto the gun visual (so the gun doesn't fall) and swaps physics between kinematic (anchored) and normal depending on which hand(s) are actually held.
+
+---
+
+### UCS_FrontGripScript
+
+**File**: `Runtime/Scripts/Guns/Base/UCS_FrontGripScript.cs` | **Sync**: `None`
+
+Sits on the secondary (off-hand) `VRC_Pickup`. Forwards `OnPickup`/`OnDrop` to `UCS_TwoHandedManager.SecondaryPickup()`/`SecondaryDrop()` and toggles its own `pickupable` flag so it can't be grabbed with both controllers at once. Sets `AutoHold` based on VR vs. desktop.
+
+| Field | Type | Description |
+|---|---|---|
+| `twoHandedManager` | UCS_TwoHandedManager | The manager to notify |
+
+---
+
+### UCS_PickupEventTransferer
+
+**File**: `Runtime/Scripts/Guns/Base/UCS_PickupEventTransferer.cs` | **Sync**: `None`
+
+Routes `VRC_Pickup` events (`OnPickup`, `OnDrop`, `OnPickupUseDown`, `OnPickupUseUp`) from this object to named events on a target `UdonBehaviour`. Useful when the actual gun logic lives on a different object than the primary pickup (and, on the M4-style two-handed gun, also notifies `UCS_TwoHandedManager` of primary grip changes).
+
+| Field | Type | Description |
+|---|---|---|
+| `targetBehaviour` | UdonBehaviour | The behaviour to relay events to (typically the `UCS_ComplexGun`) |
+| `twoHandedManager` | UCS_TwoHandedManager | Optional — notified of `PrimaryPickup`/`PrimaryDrop` |
+| `pickupUseDownEvent` | string | Event name sent on `OnPickupUseDown` (default `"TriggerPull"`) |
+| `pickupUseUpEvent` | string | Event name sent on `OnPickupUseUp` (default `"TriggerRelease"`) |
+| `pickupDropEvent` | string | Event name sent on `OnDrop` (default `"Drop"`) |
+| `pickupEvent` | string | Event name sent on `OnPickup` (default `"Pickup"`) |
+
+On `OnPickup`, it also takes network ownership of `targetBehaviour.gameObject` and disables its own `pickupable` flag (so the player can't accidentally re-grab the transferer object from their own hand).

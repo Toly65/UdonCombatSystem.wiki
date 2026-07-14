@@ -1,7 +1,3 @@
-### video tutorials
-* [SparkyRiver's](https://www.youtube.com/watch?v=lrTGZMADlvo&t)
-* [Zenshiro's](https://www.youtube.com/watch?v=SIDEkL55bC8&t)
+# Guns
 
-These tutorials contain some inaccuracies with the method but act as a general guide
-the wiki is created by the creator and thus has the most accurate information
-
+This page has moved. See [Gun Setup](Gun-Setup) for the setup guide, or [Script Reference: Guns](Script-Reference-Guns) for technical documentation.
