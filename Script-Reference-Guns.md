@@ -303,7 +303,8 @@ Full VR-physical gun. Overrides the reload flow to require manual magazine inser
 |---|---|
 | `OnMagazineInserted(UCS_Mag)` | Called by `UCS_MagSocket` — adopts the mag's ammo count into `CurrentAmmo`; does **not** chamber a round (the next slide cycle does that). |
 | `TransferAmmoToMag(UCS_Mag)` | Copies `CurrentAmmo` into the mag and zeros the gun's count; also transfers physics ownership of the mag pickup. Called on ejection. |
-| `DumpMagazine()` | Immediately clears the magazine-inserted flag, hides the visual, and zeros ammo. |
+| `DumpMagazine()` | Immediately clears the magazine-inserted flag, hides the visual, and zeros ammo — does **not** touch the socketed mag itself. |
+| `ClearMagazineForSpawner()` | Called by spawner/stow systems to reset the gun to a freshly-spawned, empty state: calls `UCS_MagSocket.ClearSocketForSpawner()` (ejecting and pool-returning any socketed mag) and zeros all ammo/chamber/slide-lock state. Use this rather than `DumpMagazine()` when a gun object is being recycled from a pool, since it also clears the socket. |
 | `SetMagazineInserted(bool)` / `SetMagazineVisualVisible(bool)` | Update and (for the visible flag) sync internal magazine state. |
 | `GetInsertedMagId()` / `SetInsertedMagId(int)` | Synced ID of the currently socketed mag, used to resolve/reattach state across clients. |
 | `OnEjectionThresholdCrossed()` | Called by `UCS_PhysbonePoller` — ejects the chambered round (plays fired/unfired eject particle depending on `bulletInChamberWasFired`). |
@@ -381,6 +382,7 @@ Trigger-volume component handling physical magazine insertion and ejection for `
 | `magazineVisualObject` | GameObject | Additional visual shown when a mag is present |
 | `vrReinsertLockSeconds` | float | Brief cooldown after a VR player pulls a mag out, before that same mag can be immediately reinserted (avoids accidental re-triggering) |
 | `disableDesktopPhysicalInsertion` | bool | If true, desktop players never trigger physical insertion via collider overlap (they use the simulated reload key instead) |
+| `magSocketAnchor` | UCS_MagSocketAnchor | Companion behaviour that positions the socketed mag every frame; the socket enables/disables its GameObject as needed (see below) |
 
 | Method | Description |
 |---|---|
@@ -392,6 +394,28 @@ Trigger-volume component handling physical magazine insertion and ejection for `
 | `TryReattachSocketedMag()` | Called on pickup — re-establishes the socket/mag relationship if ownership transferred without `InsertMag` running locally. |
 | `ClearSocketForSpawner()` | Explicit reset for external systems (e.g. a gun rack/spawner) — unlike `OnEnable`, this always clears any socketed mag. |
 | `SetSocketedMagGunHeld(bool)` | Propagates gun-held state to the socketed mag's pickup, controlling whether it can be grabbed. |
+| `GetGun()` / `GetCurrentMag()` | Accessors used by `UCS_MagSocketAnchor` to resolve the gun and the currently socketed mag. |
+
+> The per-frame work of snapping the mag to the anchor point used to live in `UCS_MagSocket` itself. It's now split out into `UCS_MagSocketAnchor`, a separate `UdonSharpBehaviour` referenced via the `magSocketAnchor` field. `UCS_MagSocket.UpdateAnchorState()` toggles that GameObject active/inactive — active only while a mag is socketed **and** the local player owns the gun — which stops its `PostLateUpdate` loop from running the rest of the time, rather than every mag socket in the scene ticking every frame regardless of state.
+
+---
+
+### UCS_MagSocketAnchor
+
+**File**: `Runtime/Scripts/Guns/MagFed/Complex/UCS_MagSocketAnchor.cs` | **Sync**: `None`
+
+Drives the socketed mag's position/rotation to match the gun's `magazinePickupAnchor` every frame, via `PostLateUpdate()`. Lives as a child object of (or alongside) its `UCS_MagSocket` and is enabled/disabled by that socket's `UpdateAnchorState()` — see the note above — so the loop only runs while it's actually needed.
+
+| Field | Type | Description |
+|---|---|---|
+| `magSocket` | UCS_MagSocket | The socket this anchor serves |
+
+| Method | Description |
+|---|---|
+| `CacheAnchorTransform()` | Resolves and caches the gun's `magazinePickupAnchor` transform via `magSocket`. Called on `Start()`. |
+| `GetAnchorTransform()` | Returns the cached anchor transform. |
+
+`PostLateUpdate()` re-resolves the anchor each frame (the gun's anchor reference may change), then does nothing further if there's no socketed mag, no gun, or the local player doesn't own the gun — non-owners must not fight `VRCObjectSync`, since `PostLateUpdate` runs after sync updates and would otherwise win visually. Only the gun owner snaps the mag's pickup root to the anchor's position/rotation.
 
 ---
 

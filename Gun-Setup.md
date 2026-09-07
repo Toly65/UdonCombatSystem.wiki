@@ -96,7 +96,9 @@ Select the **root object** of the gun.
 |---|---|
 | Required Mag Pool | Drag in the Magpool from your scene (`G17Magpool` / `M4 Magpool`). When the player picks up the gun, this tells the MagBelt which type of magazine to present at the hip. |
 
-> **Multiple copies of the same gun can share one Magpool.** If you're placing several G17s (or several M4s) around your world, you don't need a separate Magpool per gun — drag all of them into a single shared `G17Magpool` / `M4 Magpool`'s **Required Mag Pool** field. One pool of, say, 4–8 spare magazines is enough to service many guns of that type. Only give a gun its own Magpool if it needs a genuinely different magazine type (different Mag Type ID or Max Ammo).
+> **A new gun type needs its own Magpool.** If you're building a gun that takes a different magazine — a different mesh, a different `Mag Type ID`, or a different Max Ammo — it needs a Magpool of its own, and **Required Mag Pool** must point at it. This field is not something you can leave at the prefab default: a gun pointed at the G17's pool will be handed pistol magazines.
+
+> **Multiple copies of the *same* gun can share one Magpool.** If you're placing several G17s (or several M4s) around your world, you don't need a separate Magpool per gun — drag all of them into a single shared `G17Magpool` / `M4 Magpool`'s **Required Mag Pool** field. One pool of, say, 4–8 spare magazines is enough to service many guns of that type. Only give a gun its own Magpool if it needs a genuinely different magazine type (different Mag Type ID or Max Ammo).
 
 ### Hit effects
 
@@ -104,10 +106,12 @@ Without these the gun fires silently with no visual feedback. Two pools are need
 
 | Field | What it does |
 |---|---|
-| Hit Effect Pool | A `UCS_HitEffectsPool` containing your hit decal prefab — appears where bullets land on surfaces |
-| Bullet Spark Pool | A `UCS_HitEffectsPool` containing your bullet spark prefab — the flash on impact |
+| Bullet Spark Pool | Impacts on **world geometry** — the spark/puff where a bullet hits a wall or the floor |
+| Hit Effect Pool | Impacts on **players** — blood splatter and the like |
 
-Add a `UCS_HitEffectsPool` component to a GameObject in your scene (see `HitSparkPoolExample.prefab` for a working example — it's a pool GameObject with pooled `Hitspark`/`Spark` instances), assign your prefab and an initial pool size of 4–8, then drag that component into both fields. You can use the same pool for both if you only have one effect prefab. See [Health System Setup](Health-System-Setup) for more on this prefab.
+**Bullet Spark Pool is the one you want at minimum**, since most shots land on the world rather than on a player. A gun with neither assigned fires with no visual feedback at all.
+
+Add a `UCS_HitEffectsPool` component to a GameObject in your scene (see `HitSparkPoolExample.prefab` for a working example — it's a pool GameObject with pooled `Hitspark`/`Spark` instances), assign your prefab and an initial pool size of 4–8, then drag that component into the matching field. You can point both fields at the same pool if you only have one effect prefab and don't care about the distinction. See [Health System Setup](Health-System-Setup) for more on this prefab.
 
 ### Audio
 
@@ -119,13 +123,23 @@ Turn on for VR controller rumble on each shot.
 
 ### Fields already wired in the prefabs
 
-You usually don't need to touch these — they're pre-assigned to the matching child objects:
+Pre-assigned to the matching child objects. If you're using a prefab as-is you can leave them alone:
 
 - Mag Socket → `MagazineSocket` child
 - Slide Phys Bone → the slide's VRCPhysBone
 - Slider Handler → `UCS_SliderHandler` on the slide object
-- Magazine Visual Root → the gun's visual root
 - Magazine Pickup Anchor → `MagazinePickupAnchor` child
+
+### Fields you must re-assign when building a new gun
+
+These *look* wired because the prefab filled them in, but the value stops being correct as soon as you change the gun:
+
+| Field | Why it needs redoing |
+|---|---|
+| Magazine Visual Root | Points at the gun's visual root. The moment you swap the visual (Step 3) the old reference is stale — assign the new visual root. |
+| Required Mag Pool | Must point at the Magpool for *this* gun's magazine type — see above. |
+| Mag Belt | Points at a `MagBelt` object in the scene, so it goes stale whenever you drop the gun into a different scene. Re-assign it there — see Step 7. |
+| Hit Effect Pool / Bullet Spark Pool | Scene references, same story: they point at pool objects, not at prefab children. |
 
 ### Desktop reload compatibility
 
@@ -152,7 +166,88 @@ If you change Pool Size, click **Generate Pool** in the Inspector to rebuild the
 
 ## Step 6 — Set up animations
 
-The gun animator needs several clips to drive the slide and fire cycle. This is the most involved part of setup — see the original setup notes bundled in the package (`Runtime/DOCS/SetupDocs/ComplexGunSetup.md`) for the full clip list (Slide Moving Back, Slide Fully Rear, Slide Locked Back, Slide Returning, Slide Forward, Fire Cycle, Fire Cycle Lock, Enable Bullet, Disable Bullet) and the optional AnimatorAsCode-based generator tool (**Tools → Gun Slide → Animator Generator**) that can wire the animator layers for you automatically. Both included prefabs already have working animators, so you can skip this step entirely if you're just re-skinning the G17 or M4.
+**Both included prefabs already have working animators.** If you're re-skinning the G17 or M4 — swapping the mesh but keeping the same slide/bolt object structure — skip this step entirely. You only need it when you're building a gun with its own moving parts.
+
+The animator drives the slide/bolt visually. It doesn't decide anything: the gun scripts write a handful of animator parameters, and the animator just renders the result.
+
+### 6a — The parameters the gun scripts write
+
+| Parameter | Type | Written by | Meaning |
+|---|---|---|---|
+| `SlideStretch` | Float | `UCS_PhysbonePoller` | How far back the slide is. 0 = fully forward, 1 = fully rear. The poller samples the slide's VRCPhysBone stretch every frame and writes it here. |
+| `SlideLocked` | Bool | `UCS_SliderHandler` / gun | Slide is latched back (last round, or the player racked and locked it). |
+| `SlideGrabbed` | Bool | `UCS_SliderHandler` | Player is holding the slide/charging handle. |
+| `IsFiring` | Trigger | gun | One shot fired — plays the fire cycle. It's a Trigger, not a Bool, so rapid fire gets a clean rising edge per shot. |
+| `IsFiringLock` | Bool | gun | Fired the last round — the cycle ends held open instead of returning. Optional: guns that don't lock open on the last round (G3) never use it, and the tool skips the state entirely when **Manual Lock Only** is ticked. |
+| `BulletVisible` | Bool | gun | Whether the chambered round is visible. |
+
+### 6b — PhysBone setup for `SlideStretch`
+
+The slide is grabbed via a VRCPhysBone with **Allow Grabbing** on (see the `Slide Stuff / PhybonePoller` and `Slider handler and physbone / PhysbonePoller` objects in Step 2). The PhysBone itself is referenced by **`UCS_SliderHandler`**, not by the poller — `UCS_PhysbonePoller` just reports the stretch value that becomes `SlideStretch`.
+
+**Set the stretch range by moving the child bone, not by typing a number.** A PhysBone's rest length is the distance from its root to its child, and a stretch value of 1 means the bone has travelled twice its own length. So place the child GameObject at roughly **half** the slide's anticipated travel distance: pulling the slide its full travel then moves the bone twice its length, which reads as a stretch of 1.
+
+Too close and the slide hits full stretch after a fraction of the pull; too far and it never reaches full stretch at all.
+
+Get this roughly right, because the generated animator uses fixed thresholds — **0.35** for "past the ejection point" and **0.95** for "fully rear". If pulling the slide all the way back only ever reads 0.6, it will never register as fully rear and will never lock. Move the child bone until a full pull lands near 1.0; the thresholds are constants in the tool's source and aren't meant to be edited.
+
+### 6c — What each clip needs to contain
+
+Clips fall into two kinds:
+
+- **Motion-time clips** — the animator scrubs them by `SlideStretch` instead of playing them. Length is irrelevant (1 second is convenient); what matters is that **t=0 is the forward/at-rest pose and t=1 is the fully rear pose**. The curve shape between them is your stretch→position mapping — keep it linear unless you deliberately want a non-linear feel.
+- **Pose clips** — a single keyframe holding one position.
+
+| Clip | Kind | What it holds |
+|---|---|---|
+| **Slide Moving Back** | Motion-time | Forward at t=0 → fully rear at t=1. The main slide travel. |
+| **Slide Returning** | Motion-time | **Same direction as Moving Back** — forward at t=0, rear at t=1. The field is labelled "reverse" because the name *Slide Returning* invites you to animate it running backwards from the rear pose; don't. It's motion-time driven by the same `SlideStretch`, so it needs the same mapping. It's a separate clip only so you can give the return stroke different easing — if you don't care, duplicate Moving Back. |
+| **Slide Fully Rear** | Pose | Rearmost travel. |
+| **Slide Locked Back** | Pose | Slightly **forward** of fully rear — where the slide catch actually holds it. Animate the catch/bolt release lever into the notch here too if it moves. |
+| **Slide Forward** | Pose | Closed, at rest. |
+| **Fire Cycle** | Plays through | Slide back and fully forward again, plus anything else that reciprocates when firing (hammer, bolt group). **Don't** animate the charging handle on guns where it doesn't reciprocate — that's what the separate Charge Handle layer is for. |
+| **Fire Cycle Lock** | Plays through | The same cycle, but ending held in the locked-back position — the last round. Not needed if you tick Manual Lock Only. |
+| **Enable Bullet** / **Disable Bullet** | Pose | One key each, showing/hiding the chambered round. Toggling the GameObject's active state or the MeshRenderer's `enabled` both work — whichever is easier on your mesh. |
+| **Charge Handle Motion** *(optional)* | Motion-time | The handle's own travel, forward at t=0 → rear at t=1. Only for guns where the handle moves when pulled but not when firing (M4). |
+| **Handle Grabbed** / **Handle Not Grabbed** *(optional)* | Pose | Pivoted out vs stowed, for handles that fold (G3). |
+
+Fire Cycle length is **not** tied to Rounds Per Minute. Author it at whatever length looks right; if it turns out too long for your fire rate, set the FireCycle state's **Speed** in the animator afterwards.
+
+> **Animate against the Animator Root.** Every clip stores its paths relative to the object holding the Animator. Select that object in the Hierarchy before recording in the Animation window, or the generated layers will animate nothing.
+
+### 6d — Generating the animator
+
+The [UCS Animator Creator Tool](https://github.com/Toly65/UCS-animator-creator-Tool) wires the states, transitions and parameters for you.
+
+**Install:** it depends on [Animator As Code v1](https://github.com/hai-vr/av3-animator-as-code) — add Hai's VPM listing to VCC/ALCOM ([docs.hai-vr.dev/docs/products/listing](https://docs.hai-vr.dev/docs/products/listing)) and add the Animator As Code package to your project, then drop the tool's `Editor` folder into your project. Without AAC the editor script won't compile.
+
+**Run it:**
+
+1. `Tools > Gun Slide > Animator Generator`.
+2. Select your gun's animator object in the Hierarchy and press **Populate From Selected GameObject** to fill Gun Animator and Animator Root. (Or assign them by hand.)
+3. Assign an **Asset Container** — the asset the generated clips and state machines are written into. Leave it empty to let AAC choose.
+4. Assign your clips from the table above.
+5. Tick the options that apply:
+
+| Option | Tick it when |
+|---|---|
+| **Include Charge Handle Layer** | The charging handle moves when pulled but not when firing (M4). |
+| **Manual Lock Only** | The slide latches only when the player racks it, never on the last round (G3). Hides the Fire Cycle Lock field. |
+| **Include Charge Handle Grab Layer** | The handle pivots out when grabbed (G3). |
+
+6. **Generate.**
+
+### 6e — What gets generated
+
+- **SlideLayer** — the slide position states: `SlideForward`, `SlideMovingBack`, `SlidePassedEjection`, `SlideFullyRear`, `SlideLockedBack`, `SlideReturning`, driven by `SlideStretch` and `SlideLocked`. `SlidePassedEjection` uses the same clip as `SlideMovingBack`; it exists as a distinct state so Udon can poll the animator and know when the slide has travelled far enough to eject a casing.
+- **ChargeHandleLayer** / **ChargeHandleGrabLayer** — optional, per the toggles above.
+- **FireCycleLayer** — overrides the slide layer while the gun auto-cycles.
+- **BulletLayer** — chambered-round visibility.
+
+### 6f — Things that will bite you
+
+- **Regenerating overwrites the generated layers.** Any hand edits — including a FireCycle state Speed you tuned — are lost. Re-apply them after each regeneration.
+- **The tool disables looping on every clip you assign**, editing the clip assets themselves. This is deliberate help, not a side effect: looping clips break this animator setup, since the motion-time and hold-at-end states both depend on a clip that plays once and stays put.
 
 ---
 
