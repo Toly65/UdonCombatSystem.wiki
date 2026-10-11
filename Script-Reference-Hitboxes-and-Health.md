@@ -12,10 +12,10 @@ UdonSharpBehaviour
         └── UCS_PlayerHitbox        (player-specific: team filtering, forwards to health object)
 
 UdonSharpBehaviour
-  ├── UCS_PlayerHealthObjectBase    (health, LOD hitbox sets, death handoff, synced/shadow health)
-  ├── UCS_HitboxUpdater             (per-frame bone tracking + avatar-scale sizing + LOD subscription, shared across all players)
-  ├── UCS_HealthBarsManager         (desktop/VR health bar fill + color, shown per local player)
-  ├── UCS_HeadTracker                (screen-camera/head-tracked anchor for the desktop bar)
+  ├── UCS_PlayerHealthObjectBase    (health, LOD hitbox sets + distances, death handoff, synced/shadow health, hit sound + damage vignette)
+  ├── UCS_HitboxUpdater             (per-frame bone tracking + avatar-scale sizing + distance LOD switching, shared across all players)
+  ├── UCS_HealthBarsManager         (desktop/VR health bar fill + color, desktop ammo display)
+  ├── UCS_HeadTracker                (screen-camera/head-tracked anchor for the desktop HUD; fits its canvas to the screen)
   └── UCS_WristTracker               (lower-arm/hand-tracked anchor for the VR wrist bar)
 ```
 
@@ -47,9 +47,11 @@ Defined in `UCS_PlayerHitbox.cs`. Values `0`–`18` map directly to `UnityEngine
 |---|---|
 | `None = -1` | No tracking |
 | `Hips = 0` … `RightHand = 18` | Direct `HumanBodyBones` mapping (Hips, LeftUpperLeg, RightUpperLeg, LeftLowerLeg, RightLowerLeg, LeftFoot, RightFoot, Spine, Chest, Neck, Head, LeftShoulder, RightShoulder, LeftUpperArm, RightUpperArm, LeftLowerArm, RightLowerArm, LeftHand, RightHand) |
-| `TorsoBox = 100` | Synthetic box spanning Hips→Neck, oriented along that axis |
-| `LegBox = 101` | Synthetic box spanning Hips→(midpoint of both feet), oriented along that axis |
-| `FullBodyPill = 102` | Single capsule following the player's root position, sized from shoulder/arm span and head proportion |
+| `TorsoBox = 100` | Synthetic box spanning Hips→Neck, oriented along that axis; width/depth from the upper-arm span (`torsoWidthMultiplier` / `torsoDepthMultiplier`) |
+| `LegBox = 101` | Synthetic box spanning Hips→(midpoint of both feet), extended down to the soles, oriented along that axis |
+| `FullBodyPill = 102` | Single capsule from the soles of the feet to the top of the measured head, width from the upper-arm span |
+
+The `Head` value (10) is used by the shipped head box on LOD 1; its size comes from `UCS_HitboxUpdater`'s per-avatar head measurement (see below) rather than a fixed scale.
 
 `UCS_PlayerHitbox.targetBone` (also a `HitboxTrackingType`) is used alongside `trackingBone` for hitboxes that stretch **between** two bones (e.g. a forearm capsule between elbow and wrist) — `UCS_HitboxUpdater` sizes the hitbox's Y scale to the distance between `trackingBone` and `targetBone`.
 
@@ -61,11 +63,20 @@ Defined in `UCS_PlayerHealthObjectBase.cs`:
 
 | Value | Meaning |
 |---|---|
-| `Pill = 0` | Single full-body capsule — cheapest, least precise. **The only tier actually built/shipped today.** |
-| `SegmentedPill = 1` | A handful of boxes/capsules (torso, legs, etc.) — middle ground. *Planned; the enum value and switching logic exist, but no LOD 1 hitbox content ships yet.* |
-| `Articulated = 2` | Per-bone hitboxes (head, chest, each limb) — most expensive, most precise. *Planned; not yet built.* |
+| `Pill = 0` | Single full-body capsule. Cheapest, least precise. Shipped. |
+| `SegmentedPill = 1` | Separate head, torso (`TorsoBox`) and legs (`LegBox`) boxes. Shipped, and the prefab's `maxLOD`. |
+| `Articulated = 2` | Per-bone hitboxes (head, chest, each limb). Most expensive, most precise. Supported, but the prefab ships no LOD 2 hitboxes. |
 
-Higher LOD = more active colliders per player = more precise hit detection at higher performance cost. `UCS_PlayerHealthObjectBase.maxLOD` caps how detailed a given player object is allowed to get; `UCS_HitboxUpdater` decides the active LOD per tracked player and calls `SwitchPlayerLOD`. The LOD 1/Segmented and LOD 2/Articulated switching machinery is fully implemented and ready — it's only the actual hitbox prefab content for those tiers that's outstanding, so a future update can add them without further engine-level work.
+Higher LOD = more active colliders per player = more precise hit detection at higher performance cost. The active LOD for each remote player is picked by distance from the local player (`UCS_PlayerHealthObjectBase.GetLODForDistance`), capped by that object's `maxLOD`:
+
+```
+distance <= articulatedMaxDistance (15 m)   → Articulated
+distance <= segmentedPillMaxDistance (40 m) → SegmentedPill
+otherwise                                   → Pill
+then clamped to maxLOD
+```
+
+`UCS_HitboxUpdater` re-evaluates **one** tracked player per frame in round-robin order and calls `SwitchPlayerLOD` only when the level changes, so LOD switching costs a single distance check per frame regardless of player count.
 
 ---
 
@@ -102,14 +113,15 @@ The concrete hitbox used by the player health system. Represents one collider/tr
 | `trackingBone` | HitboxTrackingType | Which bone/synthetic mode this hitbox's `scalePoint` follows |
 | `targetBone` | HitboxTrackingType | Second bone for two-bone-span hitboxes (see above); `None` if not applicable |
 | `scalePoint` | Transform | The transform actually moved/scaled by `UCS_HitboxUpdater` (may differ from this GameObject's own transform) |
+| `boneOffset` | Vector3 | Offset from the tracked bone in bone-local space, in multiples of eye height (e.g. Y 0.05 lifts a head box). Scales with the avatar; on the head box it scales with the measured head size instead. |
 
 | Method | Description |
 |---|---|
 | `SetTrackedPlayer(VRCPlayerApi)` / `GetTrackedPlayer()` | Which player this hitbox instance currently represents. |
 | `SetTeamID(int)` / `GetTeamID()` | Team assignment; setting it also propagates to sibling hitboxes found in `hitboxes`. |
-| `HitEvent(damage, BlamedPlayerID, attackerTeamID, damageType)` | Override. Ignores the hit unless the **local player** is the one being blamed for owning this hitbox's tracked player (`localPlayer.playerId == BlamedPlayerID`) — i.e. each client only processes hits against itself. Also ignores same-team hits via `ShouldApplyHitFromTeam`. Applies `DamageMultiplier`, then calls `healthObject.SendCustomNetworkEvent(All, "ApplyDamage", damage, BlamedPlayerID, attackerTeamID, damageType)`. |
+| `HitEvent(damage, BlamedPlayerID, attackerTeamID, damageType)` | Override. Ignores the hit unless the **local player is the attacker** (`localPlayer.playerId == BlamedPlayerID`). Also ignores same-team hits via `ShouldApplyHitFromTeam`. Applies `DamageMultiplier`, then calls `healthObject.SendCustomNetworkEvent(All, "ApplyDamage", damage, BlamedPlayerID, attackerTeamID, damageType)`. |
 
-> Note: despite the parameter name `BlamedPlayerID`, this is actually checked as "does this hitbox belong to me" — the local-player gate ensures damage processing is client-authoritative per victim, then gets broadcast via network event so `ApplyDamage` runs identically everywhere.
+> **Damage is shooter-authoritative.** Every client runs the firing code for every shot, so every client's copy of a bullet may hit a hitbox, but only the shooter's client turns that into damage. That's why slightly different bullet paths on other clients (for example simulated bullets landing a frame apart) never cause double hits or missed hits: the shooter's view decides, then `ApplyDamage` is broadcast so it runs everywhere.
 
 ---
 
@@ -134,9 +146,17 @@ Owns a player's health, hitbox LOD sets, and hooks into a death handler. One ins
 | `lod1Root` / `lod1Hitboxes` | GameObject / UCS_PlayerHitbox[] | LOD 1 (Segmented Pill) tier |
 | `lod2Root` / `lod2Hitboxes` | GameObject / UCS_PlayerHitbox[] | LOD 2 (Articulated) tier |
 | `maxLOD` | HitboxLODLevel | Highest LOD this object is allowed to switch to |
+| `articulatedMaxDistance` | float | Within this distance (m) use LOD 2. Default 15. |
+| `segmentedPillMaxDistance` | float | Within this distance (m) use LOD 1; beyond it LOD 0. Default 40. |
+| `localHitAudioSource` | AudioSource | 2D source for the local hit sound (`LocalHitAudio` in the prefab; its VRC Spatial Audio Source has spatialization off) |
+| `localBulletHitSounds` | AudioClip[] | Random clip played when the local player takes `DamageType.Bullet` damage |
+| `damageVignette` | Renderer | Renderer using `UCS/DamageVignette` (see [Script Reference: Effects and Projectiles](Script-Reference-Effects-and-Projectiles#damage-vignette)) |
+| `vignetteHoldSeconds` | float | Seconds the vignette stays at full strength after a hit (default 0.4) |
+| `vignetteFadeSeconds` | float | Seconds it then takes to fade out (default 2) |
 
 | Method | Description |
 |---|---|
+| `GetLODForDistance(float)` | Returns the LOD level (0/1/2) for a distance, clamped to `maxLOD`. |
 | `GetShadowHealth()` / `GetSyncedHealth()` | See "Shadow health vs. synced health" below. |
 | `SetTrackedPlayer(VRCPlayerApi)` | Assigns which player this object represents; propagates to all LOD hitbox arrays and registers/unregisters with `_hitboxUpdater`. |
 | `GetLODRoot(level)` / `GetLODHitboxes(level)` | Accessors by numeric LOD level (0/1/2). |
@@ -163,6 +183,13 @@ FlushHealthSync()
 
 This means all clients see damage feedback (numbers/bar movement) instantly via the network-called `ApplyDamage`, while the actual `[UdonSynced] health` variable — which is what late-joiners and reconnecting clients pick up — is only serialized at a throttled rate to avoid spamming sync traffic on rapid-fire weapons.
 
+#### Local damage feedback
+
+Two effects run only on the victim's own client:
+
+- **Hit sound:** in `ApplyDamage`, if `damageType` is `Bullet` and this object's tracked player is the local player, a random `localBulletHitSounds` clip plays on `localHitAudioSource`.
+- **Damage vignette:** `PushLocalHealthBarUpdate()` (the same owner + local player path that feeds the health bar) works out the target strength as `1 - health / maxHealth`. When that rises (the player took damage), the vignette jumps to it, holds for `vignetteHoldSeconds`, then fades to 0 over `vignetteFadeSeconds` via a self-scheduling `_FadeDamageVignette` loop that stops once faded. A drop in target (healing, respawn) only ever lowers it. The renderer is disabled whenever the strength is 0, so a healthy player pays nothing for it.
+
 ---
 
 ### UCS_HitboxUpdater
@@ -175,14 +202,22 @@ Single shared component (one per scene) that drives all players' hitbox position
 |---|---|---|
 | `maxHitboxCapacity` | int | Max simultaneously-active hitboxes across all players (default 800) |
 | `maxPlayerCapacity` | int | Max tracked players (default 80) |
+| `torsoWidthMultiplier` / `torsoDepthMultiplier` | float | Torso box width/depth as a multiple of the upper-arm root span (defaults 1.3 / 0.75) |
+| `headToEyeRatio` | float | Head bone → eye midpoint distance on a realistic adult, as a fraction of eye height (default 0.075). Lower = bigger heads. |
+| `eyeSpanRatio` | float | Left eye → right eye distance on a realistic adult, as a fraction of eye height (default 0.04). Lower = bigger heads. |
+| `maxHeadScaleRatio` | float | Cap on the measured head size, in multiples of eye height (default 3). Guards against avatars with misplaced eye bones. |
+| `headSizeMultiplier` | float | Flat multiplier on the head box after measuring (default 1.15) |
+| `logHeadSizing` | bool | Log each avatar's head measurements, for tuning the ratios above |
+
+**Per-avatar head sizing:** when a player's avatar is sized, the updater measures the distance from the head bone to the midpoint of the eyes and the distance between the eyes, compares each to what a realistic adult of that eye height would have (`headToEyeRatio`, `eyeSpanRatio`), and scales the head box by the larger result, capped by `maxHeadScaleRatio`. It never goes below a realistic head for that eye height, so only bigger-than-realistic heads grow; avatars with big stylised heads get a correspondingly big head box. Avatars without eye bones fall back to eye height alone. The head box's `boneOffset` scales with the measured head instead of eye height, and the same measurement decides how far the `FullBodyPill` capsule extends above the eyes.
 
 | Method | Description |
 |---|---|
-| `PostLateUpdate()` (VRC callback) | For every currently active (subscribed) hitbox, repositions its `scalePoint`/transform based on `trackingBone` — direct bone position for 0–18, or the `TorsoBox`/`LegBox`/`FullBodyPill` synthetic logic for 100+. Runs after avatar bones update each frame. |
+| `PostLateUpdate()` (VRC callback) | For every currently active (subscribed) hitbox, repositions its `scalePoint`/transform based on `trackingBone` (direct bone position for 0–18, or the `TorsoBox`/`LegBox`/`FullBodyPill` synthetic logic for 100+), applying `boneOffset`. Boxes are oriented with a full rotation, not just an up vector, so their width and depth axes stay stable as the player turns. Then re-evaluates the LOD of one tracked player (round robin). Runs after avatar bones update each frame. |
 | `RegisterPlayer(GameObject)` / `UnregisterPlayer(GameObject)` | Adds/removes a `UCS_PlayerHealthObjectBase` from tracking; register starts it at LOD 0. |
 | `SwitchPlayerLOD(healthObj, newLOD)` | Unsubscribes the old LOD's hitboxes (and deactivates its root), subscribes the new LOD's hitboxes (and activates its root). |
 | `SetPlayerHitboxesActive(healthObj, active)` | Subscribes/unsubscribes the current LOD's hitboxes without changing LOD. |
-| `OnAvatarEyeHeightChanged(player, prevEyeHeight)` (VRC callback) | Queues that player for a delayed resize pass (one frame's delay lets avatar bones settle) which recomputes hitbox scale (`ApplySizingForPlayer`/`ApplySizingToTier`) for `FullBodyPill`, `TorsoBox`, `LegBox`, and two-bone-span hitboxes based on the new eye height and live bone measurements (shoulder/upper-arm span, head-to-neck proportion, etc). |
+| `OnAvatarEyeHeightChanged(player, prevEyeHeight)` (VRC callback) | Queues that player for a resize pass about 1 second later (so avatar bones have settled), which recomputes hitbox scale (`ApplySizingForPlayer`/`ApplySizingToTier`) for `FullBodyPill`, `TorsoBox`, `LegBox`, the head box, and two-bone-span hitboxes from the new eye height and live bone measurements (upper-arm span, head and eye bones). Several players changing avatars at once are batched into the same pass. |
 
 Only hitboxes belonging to the *currently active LOD* for each player are in the per-frame position-update set — this is the actual performance-saving mechanism behind the LOD system (inactive-LOD hitboxes aren't repositioned or collider-checked).
 
@@ -192,17 +227,27 @@ Only hitboxes belonging to the *currently active LOD* for each player are in the
 
 **File**: `Runtime/Scripts/Hitboxs/healthUI/UCS_HealthBarsManager.cs` | **Sync**: `None`
 
-Drives the fill amount and color of the local player's health bar, and shows/hides the desktop vs. VR bar based on `Networking.LocalPlayer.IsUserInVR()`.
+Drives the fill amount and color of the local player's health bar, shows/hides the desktop vs. VR bar based on `Networking.LocalPlayer.IsUserInVR()`, and runs the desktop ammo display.
 
 | Field | Type | Description |
 |---|---|---|
 | `desktopHealthSystem` / `vrHealthSystem` | GameObject | Root objects shown/hidden based on VR state |
 | `desktopHealthFill` / `vrHealthFill` | Image | The fillable UI images |
-| `highHealthColor` / `mediumHealthColor` / `lowHealthColor` | Color | Thresholds at >66%, >33%, and ≤33% health |
+| `desktopHealthBar` | GameObject | The desktop bar inside the head-tracked root. Kept hidden for VR users even while they borrow the root for heads-up messages. |
+| `highHealthColor` / `mediumHealthColor` / `lowHealthColor` | Color | Thresholds at >66%, >33%, and ≤33% health. `lowHealthColor` is also used for low ammo. |
+| `ammoPanel` | GameObject | Bottom-right desktop ammo panel; shown only while the local desktop player holds a gun |
+| `ammoCountText` / `ammoCapacityText` / `reloadKeyText` | TextMeshProUGUI | Rounds in the gun, `/ magazine size`, and the reload key badge text |
+| `ammoColor` | Color | Normal ammo count color |
+| `promptActiveColor` | Color | Reload key color when the gun is empty (VRChat HUD green) |
+| `ammoPollSeconds` | float | How often the held gun is checked (default 0.1) |
 
 | Method | Description |
 |---|---|
 | `PushHealthUpdate(currentHealth, maxHealth)` | Called by `UCS_PlayerHealthObjectBase.PushLocalHealthBarUpdate()` (owner + local player only) whenever `shadowHealth` changes. Recomputes fill percent and color for both bars and refreshes visibility. |
+| `_AcquireHeadHud()` / `_ReleaseHeadHud()` | Borrow the head-tracked HUD root for a heads-up message (turns it on for VR users too). Counted, so overlapping messages don't hide each other. |
+| `_PollAmmo()` | Desktop only, self-scheduling every `ammoPollSeconds`. Finds the gun in the local player's right (then left) hand via `GetPickupInHand`, checking the pickup and its parent for a `UCS_BaseGun` (the pickup is normally the gun's `Primary Grip` child), and updates the panel from `GetAmmoCount()` / `GetAmmoCapacity()` / `HasInfiniteAmmo()`. Text only changes when a value changes. Guns need no HUD wiring. |
+
+All HUD graphics use always-on-top materials (`Runtime/Materials/UI.mat` for images, `LiberationSans SDF - HUD Overlay` for TextMeshPro) so a held gun close to the camera can't hide them.
 
 ---
 
@@ -210,7 +255,14 @@ Drives the fill amount and color of the local player's health bar, and shows/hid
 
 **File**: `Runtime/Scripts/Hitboxs/healthUI/UCS_HeadTracker.cs` | **Sync**: `None`
 
-Anchors the desktop health bar to the local player's viewpoint every `PostLateUpdate()` — uses the active screen camera if present, otherwise falls back to head tracking data. No configurable fields.
+Anchors the desktop HUD to the local player's viewpoint every `PostLateUpdate()`: uses the active screen camera if present, otherwise falls back to head tracking data.
+
+On desktop it also **fits `fitCanvas` to the screen**: whenever `VRCCameraSettings.ScreenCamera`'s FOV or aspect changes, it sets the canvas to `canvasReferenceHeight` units tall by `canvasReferenceHeight × aspect` wide and scales it so it exactly covers the camera's view at the canvas's local Z distance. Corner-anchored HUD elements therefore stay in the corners at any FOV, window size or aspect ratio. Fitting is disabled for VR users (checked once in `Start()`), so in VR the canvas keeps its authored size and only center-anchored elements are meaningful.
+
+| Field | Type | Description |
+|---|---|---|
+| `fitCanvas` | RectTransform | World-space canvas child to fit to the screen on desktop (the prefab's `Canvas`). Leave empty to disable fitting. |
+| `canvasReferenceHeight` | float | Canvas height in UI units (default 1000); width follows the screen aspect |
 
 ---
 

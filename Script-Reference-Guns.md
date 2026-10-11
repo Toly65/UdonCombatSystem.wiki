@@ -8,7 +8,7 @@
 
 ```
 UdonSharpBehaviour
-  └── UCS_BaseGun                  (feed-agnostic firing core: fire modes, raycast/projectile, audio, haptics, animation hooks)
+  └── UCS_BaseGun                  (feed-agnostic firing core: fire modes, raycast/simulated/rigidbody bullets, bullet audio, haptics, animation hooks)
         └── UCS_MagFedGun          (detachable box-magazine feed model: MagazineSize, whole-mag reload)
               ├── UCS_ArcadeGun    (stub — reload animation override only, not yet functional)
               └── UCS_ComplexGun   (physical slide + mag socket, VR-physical reload)
@@ -56,11 +56,14 @@ TriggerPull()
       Safe  → nothing
 
 FireGun()  [runs on ALL clients — invoked via network event]
-  → for each muzzle (MuzzlePoint, or all of MuzzlePoints if multipleBarrels):
-      if UseProjectiles: ProjectileManager.SpawnProjectile(pos, dir, ProjectileSpeed) [+ shotgun spread if shotgunMode]
-      else if Raycast:   BulletRaycast(muzzle)
+  → for each muzzle (MuzzlePoint, or all of MuzzlePoints if multipleBarrels): FireFromMuzzle(muzzle)
+      UseProjectiles && ProjectileManager set → ProjectileManager.SpawnProjectile(pos, dir, ProjectileSpeed) per pellet
+      else SimulatedProjectiles              → SpawnSimulatedProjectile(pos, dir) per pellet
+      else Raycast                           → BulletRaycast(muzzle)
+      (pellets = PelletsPerShot with ProjectileSpreadAngle spread when shotgunMode, else 1)
   → GunAnimator.SetBool("IsFiring"/"IsFiringLock", ...)
-  → FireSound.PlayOneShot(), MuzzleFlashParticleSystem.Play(), BulletEjectParticleSystem.Play()
+  → FireSound: played now if the listener is within ~7 m, otherwise delayed by distance / SpeedOfSound
+  → MuzzleFlashParticleSystem.Play(), BulletEjectParticleSystem.Play()
   → haptic feedback (local player only, via hapticFeedback fields)
   → [owner only] ConsumeFiredRound() → CurrentAmmo--; if empty, SetChamberEmpty network event + optional AutoReload
   → if FireMode == Burst: decrement burstShotsRemaining, re-schedule FireGun after BurstDelay while > 0
@@ -68,16 +71,55 @@ FireGun()  [runs on ALL clients — invoked via network event]
 
 `BulletRaycast(muzzle)` fires two separate `Physics.Raycast` calls:
 
-1. Against `HitLayers` — applies an impulse (`ImpactForce`) to any hit `Rigidbody` (taking ownership of it for the firing player first) and, if the collider has a `UCS_Hitbox` component, calls:
+1. Against `HitLayers` — `ApplyBulletHit` applies an impulse (`ImpactForce`) to any hit `Rigidbody` (taking ownership of it for the firing player first) and, if the collider has a `UCS_Hitbox` component, calls:
    ```csharp
    hitbox.HitEvent((int)Damage, cachedPickupOwner != null ? cachedPickupOwner.playerId : -1, -1, (int)DamageType.Bullet);
    ```
    The attacker team ID argument is currently always passed as `-1` (unused/reserved) from `UCS_BaseGun` — team-aware damage is implemented on the receiving side by `UCS_PlayerHitbox` (see [Script Reference: Hitboxes and Health](Script-Reference-Hitboxes-and-Health)).
-2. Against `EffectLayers` — used purely to place hit decal (`HitEffectsPool`) and bullet spark (`BulletSparkPool`) effect instances at the impact point/normal. If this ray misses but the damage ray hit, the damage ray's hit point is used as a fallback for effect placement.
+2. Against `EffectLayers` — `SpawnImpactEffects` places hit decal (`HitEffectsPool`) and bullet spark (`BulletSparkPool`) effect instances at the impact point/normal and plays a `SurfaceImpactSounds` clip there. If this ray misses but the damage ray hit, the damage ray's hit point is used as a fallback for effect placement.
 
-### Projectile mode
+Because `FireGun` runs on every client, every client raycasts every shot. Only the shooter's client turns a hitbox hit into damage (see `UCS_PlayerHitbox.HitEvent` in [Script Reference: Hitboxes and Health](Script-Reference-Hitboxes-and-Health)), while effects and rigidbody impulses happen everywhere.
 
-When `UseProjectiles` is enabled, `FireGun` calls `ProjectileManager.SpawnProjectile(position, direction, speed)` instead of raycasting for damage. If `Raycast` is also enabled it still fires the raycast for instant-hit damage — useful for tracer-style visuals with hitscan damage. If neither is enabled, nothing happens on fire but the animation/audio/haptics still play.
+### Simulated projectile mode
+
+When `SimulatedProjectiles` is enabled (and no rigidbody projectile manager is in use), each pellet becomes a simulated bullet: a slot in a set of arrays on the gun (position, velocity, expiry time, in-flight flag, whizz flag, tracer). No GameObject, Rigidbody or collider is created per bullet.
+
+```
+SpawnSimulatedProjectile(pos, dir)   [on every client, inside FireGun]
+  → first use: allocate MaxSimulatedProjectiles slots; clone TracerTemplate once per slot
+  → take the next slot (round robin; reuses the oldest bullet when all are in flight)
+  → velocity = dir × SimulatedProjectileSpeed, expiry = now + SimulatedProjectileLifetime
+  → tracer on for every TracerEveryNthRound-th round
+  → whizz allowed only if the gun's holder is not the local player
+  → start the loop if it isn't running: SendCustomEventDelayedFrames(_SimulateProjectiles, 1)
+
+_SimulateProjectiles()   [self-scheduling, once per frame while any bullet is in flight]
+  for each in-flight bullet:
+    velocity += Physics.gravity × SimulatedGravityMultiplier × dt
+    step = velocity × dt
+    whizz check: closest point on this step's segment to the local head; within WhizzRadius → play once there
+    Physics.Raycast(pos, step, |step|, HitLayers | EffectLayers)
+      hit on HitLayers    → ApplyBulletHit (same as raycast mode)
+      hit on EffectLayers → SpawnImpactEffects (sparks, decal, impact sound)
+      any hit             → bullet ends
+    past expiry → bullet ends
+    otherwise advance; tracer drawn over this frame's travel
+  reschedule for next frame if anything is still in flight, else stop
+```
+
+Each frame's raycast starts where the previous one ended, so even a 900 m/s bullet can't pass through a thin wall between frames. The loop uses `SendCustomEventDelayedFrames` rather than `Update`, so an idle gun costs nothing and subclasses with their own `Update` (like `UCS_ComplexGun`) aren't affected.
+
+Unlike raycast mode, a simulated bullet stops at the **first** collider on either layer mask. Effects only spawn on `EffectLayers` hits, so a bullet hitting a player hitbox (normally on a hit-only layer) does damage but no spark or impact sound, matching raycast mode.
+
+Every client simulates its own copy of each bullet, so copies can land slightly differently between clients. Damage stays consistent because only the shooter's copy counts. Bullets are not synced and are not visible to players who join mid-flight.
+
+### Rigidbody projectile mode
+
+When `UseProjectiles` is enabled and a `ProjectileManager` is assigned, `FireGun` calls `ProjectileManager.SpawnProjectile(position, direction, speed)` per pellet and does **not** raycast; hit detection and damage are up to the projectile prefab. If `UseProjectiles` is enabled but no manager is assigned, the gun falls back to raycasting if `Raycast` is also enabled. With no bullet mode enabled, nothing happens on fire but the animation/audio/haptics still play.
+
+### Gunshot audio and the speed of sound
+
+`FireGun` plays `FireSound` on `barrelAudioSource` immediately for listeners within about 7 m (including the shooter). For anyone further away it schedules `_PlayDelayedFireSound` after `distance / SpeedOfSound` seconds, measured from the local player's head. Each queued shot plays independently, so automatic fire stays in rhythm. Set `SpeedOfSound` to 0 to make gunshots instant.
 
 ### Auto fire loop
 
@@ -96,8 +138,86 @@ StopAuto()  → isAutoFiring = false  (next FireAuto() call exits silently)
 
 - Guns use **Manual sync** (`BehaviourSyncMode.Manual`). Synced fields on `UCS_BaseGun`: `CurrentAmmo`, `isReloading`, `bulletChambered`. `UCS_ComplexGun` additionally syncs `syncedMagazineVisualVisible` and `syncedMagazineId`.
 - Firing, chamber state, and hit/impact effects propagate via `SendCustomNetworkEvent(All, ...)` rather than variable sync, so every client sees the same muzzle flash, sound, and animation without needing late-join catch-up for those transient events.
+- Simulated bullets add no network traffic: the `FireGun` event is the only message, and each client simulates its own copies.
 - Ammo deduction only runs on the **owner** of the gun's ownership pickup (`GetOwnershipPickup()` / `IsPickupOwner()`). Non-owners follow chamber state via the `SetChamberLoaded`/`SetChamberEmpty` network events.
 - Ownership transfers to the local player automatically on pickup (`Pickup()` calls `Networking.SetOwner` if not already owner).
+
+---
+
+## Spawning Guns From a Pool
+
+> The single most-asked integration question. If you are writing a spawner, a
+> pickup pool, or an inventory that hands out guns, read this.
+
+### The hierarchy is not negotiable
+
+A UCS gun's synced logic lives on a **parent** of the pickup, not on the pickup
+object itself. With the companion [Udon Stow System](https://github.com/Toly65/Udon-Stow-System)
+installed, `StowableManager` sits on that same root — this is the out-of-the-box
+prefab layout, not something you have to assemble:
+
+```
+GunRoot        <- UCS_ComplexGun + StowableManager      (ALWAYS ACTIVE)
+  Pickup       <- VRC_Pickup + StowablePickup + Rigidbody (toggled to spawn/despawn)
+```
+
+A disabled GameObject receives no network events in Udon. If your spawner
+disables the gun root to despawn it, that gun stops deserializing: remote clients
+freeze on whatever ammo, slide, and stow state they last saw, and it can never
+sync its way back. **Keep the root active for the whole session and toggle only
+the pickup child.**
+
+### What a spawner must call
+
+On spawn:
+
+```csharp
+Networking.SetOwner(player, gunRoot);
+Networking.SetOwner(player, pickupChild);   // does NOT propagate from the parent
+stowableManager.ResetStowedState();         // clear stale stow state from the last life
+stowableManager.SetItemSpawned(true);
+complexGun.ClearMagazineForSpawner();       // reset ammo/chamber/slide, return any socketed mag
+pickupChild.SetActive(true);
+RequestSerialization();                     // ONE sync for all of the above
+```
+
+On despawn:
+
+```csharp
+stowableManager.ForceUnstowEverywhere();    // BEFORE hiding anything
+stowableManager.SetItemSpawned(false);
+if (pickup.IsHeld) pickup.Drop();
+pickupChild.SetActive(false);
+RequestSerialization();
+```
+
+`ForceUnstowEverywhere()` is the one that catches people out. Stow points are
+local-only — every client tracks the items stowed in its own holsters, and your
+despawn runs on one client. Without the broadcast, a player who had that gun
+stowed still has it locked to their hip, and their attachment loop drags it back
+out of the pool the next frame.
+
+Transferring ownership of the pickup child separately matters because
+`Networking.SetOwner` does not propagate to children. If the pickup has its own
+`VRCObjectSync`, the previous owner's transform sync snaps it back to the pool
+position instead of your spawn point.
+
+### Don't track pool state from the pickup's active state
+
+Pools commonly ask "is this entry active?" to decide what is in the pool. That
+is unreliable with the stow system: a stowed gun is hidden on every client that
+does not own it, and the desktop stow flow hides the pickup while it is held in
+front of the camera. A pool reading `activeSelf` will hand the same gun out
+twice.
+
+Keep a `[UdonSynced] bool` on the gun root that you set explicitly on spawn and
+despawn, and mirror it in `OnDeserialization`. `UCS_Mag` does exactly this with
+`syncedInUse` — see [Script Reference: Magazines](Script-Reference-Magazines) for
+a working implementation.
+
+Full worked example (two complete scripts, pool + item) and the reasoning behind
+each rule:
+[Udon Stow System wiki — Script Reference](https://github.com/Toly65/Udon-Stow-System/wiki/Script-Reference).
 
 ---
 
@@ -107,7 +227,7 @@ StopAuto()  → isAutoFiring = false  (next FireAuto() call exits silently)
 
 **File**: `Runtime/Scripts/Guns/Base/UCS_BaseGun.cs` | **Sync**: `Manual` | **Extended by**: `UCS_MagFedGun`
 
-Feed-agnostic firing core. Handles fire modes, raycast/projectile firing, audio, haptics, and animator hooks. Subclass this directly only for feed models UCS doesn't already provide (tube-fed, revolver, break-action); otherwise use `UCS_MagFedGun`.
+Feed-agnostic firing core. Handles fire modes, raycast/simulated/rigidbody firing, bullet audio, haptics, and animator hooks. Subclass this directly only for feed models UCS doesn't already provide (tube-fed, revolver, break-action); otherwise use `UCS_MagFedGun`.
 
 #### Inspector Fields
 
@@ -128,32 +248,46 @@ Feed-agnostic firing core. Handles fire modes, raycast/projectile firing, audio,
 | `FireMode` | FireSelection | `Safe`, `Semi`, `Auto`, or `Burst` |
 | `BurstCount` | int | Shots per burst (Burst mode only) |
 | `BurstDelay` | float | Seconds between burst shots |
-| `shotgunMode` | bool | Fire multiple pellets per shot (raycast damage pellet count is not separately implemented — shotgun spread applies to projectile mode; see source) |
+| `shotgunMode` | bool | Fire multiple pellets per shot. Spread applies to simulated and rigidbody projectiles; raycast mode fires a single ray per muzzle. |
 | `PelletsPerShot` | int | Number of pellets/projectiles when `shotgunMode` is true |
 
-**Raycast Settings**
+**Bullet Settings**
+
+The custom Inspector shows these behind a single **Bullet Mode** dropdown (None / Raycast / Simulated Projectile / Rigidbody Projectile). The dropdown writes the three bools below; runtime priority if several are set is Rigidbody (with a manager assigned) > Simulated > Raycast.
 
 | Field | Type | Description |
 |---|---|---|
-| `Raycast` | bool | Enable hitscan bullet detection |
-| `Range` | float | Max raycast distance in meters |
+| `Raycast` | bool | Hitscan mode |
+| `SimulatedProjectiles` | bool | Simulated ballistic mode (see [Simulated projectile mode](#simulated-projectile-mode)) |
+| `UseProjectiles` | bool | Rigidbody projectile mode |
+| `Range` | float | Max raycast distance in meters (Raycast mode) |
 | `HitLayers` | LayerMask | Layers that register damage hits |
-| `EffectLayers` | LayerMask | Layers that spawn hit effects / sparks (separate ray from the damage ray) |
+| `EffectLayers` | LayerMask | Layers that spawn hit effects, sparks and impact sounds |
 | `Damage` | float | Damage value passed to `UCS_Hitbox.HitEvent` |
 | `ImpactForce` | float | Impulse applied to hit rigidbodies |
 | `HitEffectsPool` | UCS_HitEffectsPool | Pool for hit decal effects |
 | `BulletSparkPool` | UCS_HitEffectsPool | Pool for bullet spark effects |
 | `HitEffectOffset` | float | Surface-normal offset for placing the hit decal |
 | `BulletSparkOffset` | float | Surface-normal offset for placing the spark |
+| `SimulatedProjectileSpeed` | float | Muzzle velocity in m/s (Inspector: Muzzle Velocity). Default 150. |
+| `SimulatedGravityMultiplier` | float | Scales `Physics.gravity` for bullet drop. Default 1. |
+| `SimulatedProjectileLifetime` | float | Seconds before a bullet that hit nothing is removed. Default 3. |
+| `MaxSimulatedProjectiles` | int | In-flight slots per gun; the oldest is reused when full. Default 32. |
+| `TracerTemplate` | LineRenderer | Optional world-space, 2-point LineRenderer cloned once per slot on first fire. The template itself is hidden. |
+| `TracerEveryNthRound` | int | 1 = every round, 3 = every third, 0 = no tracers. Default 3. |
+| `ProjectileManager` | UCS_ProjectileManager | Pool managing rigidbody projectile instances |
+| `ProjectileSpeed` | float | Velocity applied to spawned rigidbody projectiles |
+| `ProjectileSpreadAngle` | float | Max random spread angle in degrees for shotgun pellets (simulated and rigidbody) |
 
-**Projectile Settings**
+**Bullet Audio** (Raycast and Simulated modes)
 
 | Field | Type | Description |
 |---|---|---|
-| `UseProjectiles` | bool | Spawn physical projectile GameObjects on fire instead of/alongside raycasting |
-| `ProjectileManager` | UCS_ProjectileManager | Pool managing projectile instances |
-| `ProjectileSpeed` | float | Velocity applied to spawned projectiles |
-| `ProjectileSpreadAngle` | float | Max random spread angle in degrees (shotgun mode) |
+| `BulletAudioTemplate` | AudioSource | 3D AudioSource cloned into a voice pool on first use; impact and whizz sounds play from these clones at the right world position |
+| `BulletAudioVoices` | int | Size of that pool (default 6); round robin, so extra overlapping sounds cut off the oldest |
+| `SurfaceImpactSounds` | AudioClip[] | Random clip played at the impact point on `EffectLayers` hits |
+| `WhizzSounds` | AudioClip[] | Random clip played once when another player's simulated bullet passes within `WhizzRadius` of the local player's head. Empty = whizz checks are skipped entirely. |
+| `WhizzRadius` | float | Near-miss distance in meters (default 2.5) |
 
 **Gun Settings**
 
@@ -172,7 +306,8 @@ Feed-agnostic firing core. Handles fire modes, raycast/projectile firing, audio,
 | `barrelAudioSource` | AudioSource | For fire and empty-fire sounds |
 | `magazineAudioSource` | AudioSource | For mag pull/insert sounds |
 | `firemechanicsAudioSource` | AudioSource | For slide sounds |
-| `FireSound` | AudioClip | Played on each shot |
+| `FireSound` | AudioClip | Played on each shot, delayed by distance for far listeners (see `SpeedOfSound`) |
+| `SpeedOfSound` | float | Gunshot delay speed in m/s (default 343). 0 = instant for everyone. |
 | `EmptyFireSound` | AudioClip | Played when the trigger is pulled with an empty chamber |
 | `magpullSound` | AudioClip | Played when pulling the magazine |
 | `maginsertSound` | AudioClip | Played when inserting the magazine |
@@ -217,6 +352,11 @@ Base gun animator parameters set directly by name: `IsFiring` (bool), `IsFiringL
 | `Pickup()` / `Drop()` | Virtual. Base implementation takes/clears network ownership. |
 | `GunDropped()` | Call on drop to force a `RequestSerialization()` (sync ammo/reload state on ownership change). |
 | `GetCachedPickupOwner()` | Public accessor for other systems (mag sockets, belt) to query the gun's current pickup owner. |
+| `GetAmmoCount()` | Read-only `CurrentAmmo` (magazine plus chamber), for HUDs. |
+| `GetAmmoCapacity()` | Virtual. Magazine size for HUDs; 0 on the base class (no fixed magazine). `UCS_MagFedGun` returns `MagazineSize`. |
+| `HasInfiniteAmmo()` | `InfiniteAmmo \|\| InfiniteMagazine`. |
+| `_SimulateProjectiles()` | Internal per-frame loop for simulated bullets; scheduled by the gun itself. Not a network event (underscore prefix). |
+| `_PlayDelayedFireSound()` | Internal; plays `FireSound` after the speed-of-sound delay. |
 
 #### Protected / Virtual Members
 
@@ -251,6 +391,7 @@ Detachable box-magazine feed model. Sits between the feed-agnostic firing core a
 | Method | Description |
 |---|---|
 | `GetMaxAmmo()` | Protected. Returns `MagazineSize + (bulletInChamberAddsToMag ? 1 : 0)`. |
+| `GetAmmoCapacity()` | Override. Returns `MagazineSize`, used by the desktop ammo display. |
 | `InitializeAmmoState()` | Override — pre-fills `CurrentAmmo` to max capacity if it wasn't already set, then calls the base implementation to derive chamber state. |
 | `InsertMagazine()` / `PullMagazine()` | Protected. Play the configured mag-insert/mag-pull sounds on `magazineAudioSource`. |
 | `CompleteReload()` | Override — for a non-infinite magazine, refills `CurrentAmmo` to max, sets chamber loaded/empty accordingly via network event, clears `isReloading`, takes ownership if needed, and resyncs. |

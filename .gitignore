@@ -1,0 +1,2 @@
+# Unity generates these because the wiki is checked out inside Assets/; they don't belong in the wiki
+*.meta

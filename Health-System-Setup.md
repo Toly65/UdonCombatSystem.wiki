@@ -11,19 +11,27 @@ For developer-level detail on the scripts mentioned here, see [Script Reference:
 Find `Prefabs/HealthSystem.prefab` and drag one copy into your scene **per player slot** (or however your world spawns player-tracking objects — this depends on your world's player-object system). Its hierarchy looks like this:
 
 ```
-HealthSystem                        ← UCS_PlayerHealthObjectBase lives here
-  ├── SimpleDeathHandler             ← a death handler component (Teleport/Ragdoll/Station)
-  ├── LOD 0 (pill)                   ← lowest-detail hitbox tier
-  │     └── Pill Hitbox              ← UCS_PlayerHitbox + collider, scaled by Pill ScalePoint
-  ├── PlayerHealthObject              ← (grouping object)
-  ├── DesktopHeadTracker              ← head-tracked desktop health bar anchor
-  │     └── DesktopHealthbarBackground / Canvas / Image
-  ├── WristTracker / WristPoint       ← wrist-tracked VR health bar anchor
-  │     └── VRHealthbarBackground / Canvas (1) / Image
-  └── HealthBarSystem                 ← UCS_HealthBarsManager, ties the two bars together
+HealthSystem                          ← prefab root
+  ├── PlayerHealthObject              ← UCS_PlayerHealthObjectBase lives here
+  │     ├── LOD 0 (pill)              ← far tier: one capsule
+  │     │     └── Pill ScalePoint / Pill Hitbox
+  │     ├── LOD 1 (SegmentedPill)     ← near tier: head, torso and legs boxes
+  │     │     ├── Leg scale point / Cube
+  │     │     ├── Torso scalePoint / Cube
+  │     │     └── HeadScalePoint / Cube
+  │     └── LocalHitAudio             ← 2D AudioSource for the "you got shot" sound
+  ├── HealthBarSystem                 ← UCS_HealthBarsManager, ties the bars and ammo display together
+  │     ├── DesktopHeadTracker        ← UCS_HeadTracker: desktop HUD anchor, fits the canvas to the screen
+  │     │     └── Canvas
+  │     │           ├── DesktopHealthbarBackground / Image   ← bottom-left
+  │     │           └── AmmoPanel                            ← bottom-right, desktop ammo + Q Reload prompt
+  │     └── WristTracker / WristPoint ← wrist-tracked VR health bar anchor
+  │           └── Canvas (1) / VRHealthbarBackground / Image
+  ├── SimpleDeathHandler              ← a death handler component (Teleport/Ragdoll/Station)
+  └── DamageVignette                  ← fullscreen low-health vignette (huge Cube, no collider)
 ```
 
-> **LOD 0 (pill) is currently the only tier that's implemented.** The `UCS_PlayerHealthObjectBase` script has fields for LOD 1 (segmented) and LOD 2 (articulated) hitbox sets, and `UCS_HitboxUpdater` already knows how to switch between tiers, but no LOD 1/2 hitbox sets are built or shipped yet — the shipped prefab only wires up LOD 0. Those higher-detail tiers are planned for a future update; for now, leave Max LOD at 0 and don't expect LOD 1/2 to do anything even if you assign fields there.
+> **The prefab ships two hitbox tiers:** LOD 0 (one capsule) for far players and LOD 1 (separate head, torso and legs boxes) for nearby players, with Max LOD set to Segmented Pill. LOD 2 (articulated, per-bone) is supported by the scripts but ships empty; see [Understanding hitbox LOD levels](#understanding-hitbox-lod-levels).
 
 > **You only need one `HealthSystem` object per player — not one per gun, per world region, etc.** Hitboxes are assigned through VRChat's built-in player object system: your world's player-object manager instantiates one `HealthSystem` (or whatever object it lives on) per player automatically, and that instance permanently belongs to (is network-owned by) the player it was created for. There's no need to hand-place multiple hitbox setups or duplicate this prefab per gun/room — one per player slot is the whole system.
 
@@ -31,7 +39,7 @@ HealthSystem                        ← UCS_PlayerHealthObjectBase lives here
 
 ## Step 2 — Hook up UCS_PlayerHealthObjectBase
 
-Select the root `HealthSystem` object. This is where `UCS_PlayerHealthObjectBase` lives — it tracks a player's health, drives hitbox LOD switching, and reports to the local health bar and death handler.
+Select the `PlayerHealthObject` child of `HealthSystem`. This is where `UCS_PlayerHealthObjectBase` lives: it tracks a player's health, holds the hitbox LOD sets, and reports to the local health bar, damage feedback and death handler.
 
 | Field | What it does |
 |---|---|
@@ -41,20 +49,34 @@ Select the root `HealthSystem` object. This is where `UCS_PlayerHealthObjectBase
 | Hitbox Updater | Drag in the shared `UCS_HitboxUpdater` for your scene (tracks bone positions and LOD switching for all players) |
 | Local Health Bar | Drag in this object's `UCS_HealthBarsManager` (the `HealthBarSystem` child) |
 | Death Handler | Drag in the death handler you want this player to use (see Step 4) |
-| lod0Root / lod0Hitboxes | The LOD 0 root GameObject and its `UCS_PlayerHitbox` array |
-| lod1Root / lod1Hitboxes | LOD 1 root/hitboxes (if built) |
-| lod2Root / lod2Hitboxes | LOD 2 root/hitboxes (if built) |
-| Max LOD | The highest detail level this player object is allowed to use |
+| Local Hit Audio Source / Local Bullet Hit Sounds | The "you got shot" sound, see [Damage feedback](#step-3b-damage-feedback) |
+| Damage Vignette / Vignette Hold Seconds / Vignette Fade Seconds | The low-health vignette, see [Damage feedback](#step-3b-damage-feedback) |
+| lod0Root / lod0Hitboxes | LOD 0 (Pill) root GameObject and its `UCS_PlayerHitbox` array |
+| lod1Root / lod1Hitboxes | LOD 1 (Segmented Pill) root and hitboxes |
+| lod2Root / lod2Hitboxes | LOD 2 (Articulated) root and hitboxes (empty in the shipped prefab) |
+| Max LOD | The highest detail level this player object is allowed to use (Segmented Pill in the prefab) |
+| Articulated Max Distance | Players closer than this use LOD 2, if Max LOD allows it (default 15 m) |
+| Segmented Pill Max Distance | Players closer than this use LOD 1; beyond it, LOD 0 (default 40 m) |
 
 ### Understanding hitbox LOD levels
 
-UCS can track a player's hittable area at three levels of detail, switched automatically by distance/relevance through `UCS_HitboxUpdater`:
+Each remote player's hitboxes switch detail level by their distance from you:
 
-- **LOD 0 — Pill**: a single capsule collider roughly matching the whole body. Cheapest, least precise — good for distant or numerous players. **This is the only tier implemented today.**
-- **LOD 1 — Segmented Pill**: a handful of capsules/boxes (e.g. torso box, leg box) — a middle ground. *Planned, not yet built.*
-- **LOD 2 — Articulated**: individual hitboxes tracking real bones (head, chest, each limb) for precise, per-limb hit detection — most expensive, most precise. *Planned, not yet built.*
+| LOD | Name | Hitboxes | Used when |
+|---|---|---|---|
+| 0 | Pill | One capsule around the whole body. Cheapest, least precise. | Further than Segmented Pill Max Distance (40 m) |
+| 1 | Segmented Pill | Separate **head**, **torso** and **legs** boxes | Within 40 m |
+| 2 | Articulated | Per-bone hitboxes (head, chest, each limb). Most precise, most expensive. | Within Articulated Max Distance (15 m) |
 
-Higher LOD = more colliders actively checked = more precise hit detection but more performance cost. `UCS_HitboxUpdater` is what decides which LOD is active for each tracked player and subscribes/unsubscribes the right hitbox set — the switching logic is already in place and ready for LOD 1/2 content once it's added in a future update.
+`UCS_HitboxUpdater` re-checks one player's distance per frame (cycling through everyone), so switching costs almost nothing, and only the active tier's colliders are kept in position each frame. A far-away player costs the same as before the segmented tier existed.
+
+Hitboxes size themselves to each avatar. The head box is measured from the avatar's head and eye bones, so stylised and big-headed avatars get a head box that fits them; the torso box follows the avatar's upper-arm span; the legs box and the capsule reach down to the soles of the feet. The sizing knobs (Torso Width/Depth Multiplier, Head To Eye Ratio, Eye Span Ratio, Max Head Scale Ratio, Head Size Multiplier) live on the scene's `UCS_HitboxUpdater`. Turn on **Log Head Sizing** there to see each avatar's measurements while tuning.
+
+**LOD 2 ships empty.** To use it, add per-bone `UCS_PlayerHitbox` objects under an LOD 2 root (set each one's Tracking Bone, and Target Bone for limb segments that span two bones), assign `lod2Root` / `lod2Hitboxes`, and raise Max LOD to Articulated.
+
+### Headshots and damage multipliers
+
+Every `UCS_PlayerHitbox` has a **Damage Multiplier** (whole numbers). The shipped head, torso and legs boxes all use 1, so every hit does the gun's normal damage. For headshots, set the multiplier on the head box (`HeadScalePoint / Cube`), for example 2. The capsule on LOD 0 has no separate head, so players beyond 40 m always take body damage.
 
 ### Teams and friendly fire
 
@@ -64,20 +86,55 @@ Set team IDs by calling `SetTeamID(int)` on the relevant `UCS_PlayerHitbox` (or 
 
 ---
 
-## Step 3 — Health bar UI
+## Step 3 — Health bar and ammo UI
 
 `UCS_HealthBarsManager` (on `HealthBarSystem`) automatically shows the right bar based on whether the local player is in VR:
 
-- **Desktop** — a screen-space health bar anchored to the camera via `UCS_HeadTracker`, which follows the local player's head/screen camera every frame.
+- **Desktop** — a health bar in the bottom-left corner of the screen, on a canvas anchored to the camera via `UCS_HeadTracker`.
 - **VR** — a wrist-mounted health bar anchored via `UCS_WristTracker`, which follows the lower-arm/hand bones and orients itself to sit naturally on the wrist, scaling with avatar size.
 
 Both bars share the same fill color logic: green above 66% health, yellow above 33%, red below that (colors are configurable fields on `UCS_HealthBarsManager`). You generally don't need to touch this beyond making sure the Local Health Bar field on `UCS_PlayerHealthObjectBase` points at it.
+
+### Desktop ammo display
+
+While a desktop player holds a gun, an **ammo panel** appears in the bottom-right, styled after VRChat's desktop HUD: the rounds in the gun, the magazine size, and a **Q Reload** key prompt. The count turns red at 25% or less, the Q badge lights up green when the gun is empty, and guns with infinite ammo show **INF**. It hides when the player isn't holding a gun and never shows in VR.
+
+It needs no setup per gun: `UCS_HealthBarsManager` checks the local player's hands about 10 times a second and reads the held gun's ammo. The count includes the chambered round, so a full rifle with one chambered reads 31 / 30. Spare magazines on the belt aren't counted.
+
+### How the desktop HUD stays aligned
+
+On desktop, `UCS_HeadTracker` resizes the HUD canvas to exactly fill the screen whenever the FOV or window shape changes, so corner-anchored elements stay in the corners on ultrawide monitors, resized windows and any FOV setting. The canvas is always 1000 units tall, with its width following the screen's aspect ratio.
+
+If you add your own elements to this canvas:
+
+- **Anchor to a corner or edge** for desktop-only elements (like the health bar and ammo panel).
+- **Anchor to the center** for anything VR players also see, such as match announcements. VR players borrow this canvas for heads-up messages, but in VR it keeps its authored size and is not fitted to anything, so only center-anchored elements land in a sensible place for them.
+- Give images the `Runtime/Materials/UI.mat` material and TextMeshPro text the `LiberationSans SDF - HUD Overlay` material. Both draw on top of everything; with the default UI materials a held gun hides the bottom-right of the HUD.
+
+---
+
+## Step 3b: Damage feedback
+
+Two things tell a player they've been hurt. Both are already wired in the prefab, and both only ever play for the player who was hit.
+
+**Damage vignette.** Each hit darkens the edges of the screen with veined edges (the legacy VRChat combat system's damage texture, from the SDK). The lower the player's health, the further in it reaches. It holds for **Vignette Hold Seconds** (0.4) and then fades out over **Vignette Fade Seconds** (2), so it never sits on screen. It's drawn per eye, so it works in VR (including very wide-FOV headsets) and on desktop, and it never shows up in mirrors or VRChat camera photos.
+
+The look is set on `Runtime/Materials/DamageVignette.mat`:
+
+| Property | What it does |
+|---|---|
+| Damage Texture | `damageGreyNoAlpha` by default; `damageGRNoAlpha` (same SDK folder) is the red-tinted version |
+| Darkness | How dark the veins and edges get (default 2) |
+| Zoom At Low Intensity | Smaller = light hits only touch the very edges (default 0.45) |
+| Edge Mask Start | Raise to keep the effect further out toward the corners (default 0.3) |
+
+**Hit sound.** A random clip from **Local Bullet Hit Sounds** plays on `LocalHitAudio` when the player takes bullet damage. It's a 2D sound with its VRChat spatialization turned off, so it's always heard at full volume no matter where the health object is in the world.
 
 ---
 
 ## Step 4 — Choose a death handler
 
-Attach one death handler component alongside `UCS_PlayerHealthObjectBase` and assign it to the **Death Handler** field. Three are included:
+Pick one death handler component (the prefab has one on `SimpleDeathHandler`) and assign it to the **Death Handler** field on `UCS_PlayerHealthObjectBase`. Three are included:
 
 | Handler | What happens on death | Recommended? |
 |---|---|---|

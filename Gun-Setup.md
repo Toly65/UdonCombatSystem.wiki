@@ -28,40 +28,43 @@ In the Project window, locate `G17 setup.prefab` or `M4 setup.prefab` under `Pre
 ### G17 (one-handed)
 
 ```
-G17 setup                    ← VRC_Pickup + UCS_ComplexGun live here (root)
-  └── Glock 17 / Gun+animator
-        ├── Grip Point        ← where the player's hand attaches
-        ├── MuzzlePoint       ← empty Transform pointing out the barrel
-        ├── Barrel Audio      ← AudioSource for fire/empty-fire sounds
-        ├── Mechanics Audio   ← AudioSource for slide/mechanical sounds
-        ├── Bullet Casing     ← particle for ejecting spent casings
-        ├── Slide Stuff / PhybonePoller  ← VRCPhysBone + UCS_PhysbonePoller driving the slide
-        ├── MagazineSocket    ← trigger volume + UCS_MagSocket for mag insertion
-        ├── MagazinePickupAnchor  ← where the mag snaps inside the gun
-        └── trigger / trigger_safety / slide_lock_release  ← moving visual parts
-G17Magpool                    ← VRCObjectPool + UCS_MagPool, holds pooled PistolMag instances (keep in scene)
+G17 setup                     ← prefab root, just groups the gun and its mag pool
+  ├── Glock 17                ← UCS_ComplexGun (the gun root, keep it always active)
+  │     └── Primary Grip      ← VRC_Pickup + Rigidbody: the object the player actually holds
+  │           ├── Gun+animator          ← gun mesh + Animator
+  │           ├── Grip Point            ← where the player's hand attaches
+  │           ├── MuzzlePoint           ← empty Transform pointing out the barrel
+  │           │     └── Barrel Audio    ← AudioSource for fire/empty-fire sounds
+  │           ├── Mechanics Audio       ← AudioSource for slide/mag/mechanical sounds
+  │           ├── Bullet Casing         ← particle for ejecting spent casings
+  │           ├── Slide Stuff           ← PhybonePoller + SliderPhysbone driving the slide
+  │           ├── MagazineSocket        ← trigger volume + UCS_MagSocket for mag insertion
+  │           └── MagazinePickupAnchor  ← where the mag snaps inside the gun
+  └── G17Magpool              ← VRCObjectPool + UCS_MagPool, holds pooled PistolMag instances (keep in scene)
 ```
 
 ### M4 (two-handed)
 
 ```
-M4 setup                      ← VRC_Pickup + UCS_ComplexGun live here (root)
-  ├── Primary Grip point / Primary Grip   ← primary hand attachment
-  ├── Secondary grip / Exact Gun          ← second hand attachment point
-  └── Gun+animator                        ← gun mesh, audio, mechanics
-        ├── MuzzlePoint
-        ├── Barrel Audio
-        ├── Mechanics Audio
-        ├── EmptyCasingDischargeParticle
-        ├── Slider handler and physbone / PhysbonePoller
-        ├── MagazineSocket
-        ├── MagazinePickupAnchor
-        ├── charging_handle, bolt_release, bolt_group, safety_selector, mag_eject   ← moving parts
-        └── vertical_grip, RedDot, PEQ-15, LASER_Cover  ← attachment/rail accessories (swap or hide as needed)
-M4 Magpool                     ← keep in scene alongside the gun
+M4 setup                      ← prefab root, just groups the gun and its mag pool
+  ├── M4 mod 18               ← UCS_ComplexGun (the gun root, keep it always active)
+  │     └── Primary Grip      ← VRC_Pickup + Rigidbody: primary hand
+  │           ├── Grip Point
+  │           ├── Secondary grip        ← second VRC_Pickup for the off hand (Exact Gun, Front Target)
+  │           └── Gun+animator          ← gun mesh, audio, mechanics
+  │                 ├── MuzzlePoint     ← Barrel Audio sits under it
+  │                 ├── Mechanics Audio
+  │                 ├── EmptyCasingDischargeParticle
+  │                 ├── Slide stuff     ← PhysbonePoller / slider PhysBone
+  │                 ├── MagazineSocket
+  │                 ├── TwoHandedManager
+  │                 └── Visual          ← meshes, moving parts and rail accessories (swap or hide as needed)
+  └── M4 Magpool              ← keep in scene alongside the gun
 ```
 
-> `UCS_ComplexGun` and `VRC_Pickup` live on the **root object** of the gun in both prefabs — not on a child. This keeps ownership handling simple and avoids edge-case sync issues.
+> `UCS_ComplexGun` lives on the **gun root** and the `VRC_Pickup` lives on its **Primary Grip** child. Keep the gun root active for the whole session (a disabled object receives no network events) and hide/show the pickup child instead. See [Spawning Guns From a Pool](Script-Reference-Guns#spawning-guns-from-a-pool) if you spawn guns at runtime.
+>
+> Guns set up for [Simulated Projectiles](#bullet-mode) also get two extra children on the gun root, `BulletTracer` and `BulletAudio`.
 
 > **Keep the Magpool in the scene.** It manages the magazines players grab to reload — deleting it breaks reloading.
 
@@ -86,9 +89,55 @@ Select the **root object** of the gun.
 |---|---|---|
 | Fire Mode | Safe, Semi, Auto, or Burst | Semi for pistols, Auto for rifles |
 | Rounds Per Minute | Fire rate | 400–600 for pistols, 700–900 for rifles |
-| Damage | Damage per bullet | 25 |
-| Range | Max bullet range in meters | 100 |
+| Damage | Damage per bullet (in **Bullet Settings**) | 25 |
+| Range | Max bullet range in meters. Raycast mode only; simulated bullets are limited by Lifetime instead | 100 |
 | Magazine Size | Rounds per mag (this field lives on `UCS_MagFedGun`, the parent of `UCS_ComplexGun`) | 17 for pistol, 30 for rifle |
+
+### Bullet mode
+
+The **Bullet Settings** section has a **Bullet Mode** dropdown that decides how a shot travels:
+
+| Bullet Mode | How it behaves | Cost |
+|---|---|---|
+| **Raycast (hitscan)** | Instant hit along the barrel. No travel time, no drop. The default on the shipped prefabs. | Cheapest: two raycasts per shot, then nothing. |
+| **Simulated Projectile** | Real ballistics without physics objects: travel time, bullet drop, optional tracers, bullet whizz-by sounds. Each bullet is stepped with one raycast per frame, so fast bullets cannot pass through thin walls. | One small loop per bullet per frame while it is in flight; nothing when no bullets are flying. |
+| **Rigidbody Projectile** | Spawns a pooled projectile GameObject with a Rigidbody from a `UCS_ProjectileManager`. Use it for things that should behave like physical objects (grenades, rockets). | Highest: a GameObject per projectile, physics simulation and collision callbacks. |
+| None | Fires no bullet; animation, audio and haptics still play. | |
+
+> The dropdown is backed by the older `Raycast` / `UseProjectiles` checkboxes plus a new `SimulatedProjectiles` one, so existing guns keep their mode when you update.
+
+#### Simulated Projectile settings
+
+| Field | What it does | Common values |
+|---|---|---|
+| Muzzle Velocity (m/s) | Bullet speed. Above 343 m/s the bullet is supersonic and reaches a target before the sound of the shot does. | 375 for a 9 mm pistol, 900 for a 5.56 rifle |
+| Gravity Multiplier | Scales bullet drop. 0 = no drop. | 1 |
+| Lifetime (s) | Bullets that hit nothing are removed after this long. Lower it if guns are often fired into open sky. | 1.5 to 3 |
+| Max In Flight | Bullets this gun can have flying at once. When full, the oldest bullet is reused. | 32 |
+| Tracer (LineRenderer) | Optional. A world-space LineRenderer with 2 positions, cloned once per in-flight slot on the first shot. | `BulletTracer` child |
+| Tracer Every Nth Round | 1 = every round is a tracer, 3 = every third, 0 = none. | 3 |
+
+Hit Layers, Effect Layers, Damage, Impact Force and the hit effect pools work the same as in Raycast mode. A simulated bullet stops at the first collider on **Hit Layers or Effect Layers**: damage only applies on Hit Layers, sparks and impact sounds only on Effect Layers.
+
+**To switch a gun to Simulated Projectile:**
+
+1. Set **Bullet Mode** to **Simulated Projectile** and set the Muzzle Velocity.
+2. For tracers: add a child GameObject to the gun root called `BulletTracer` with a **LineRenderer** (Use World Space on, 2 positions, shadows off, an additive/unlit material such as `Runtime/Materials/BulletTracer.mat`), and drag it into **Tracer (LineRenderer)**. It is only a template, so its own position doesn't matter.
+3. For bullet audio (see below): add a child called `BulletAudio` with an **AudioSource** (Spatial Blend 1, Play On Awake off) and drag it into **Audio Source (3D template)**.
+
+### Bullet audio
+
+Shown under **Bullet Settings** for Raycast and Simulated modes:
+
+| Field | What it does |
+|---|---|
+| Audio Source (3D template) | A 3D AudioSource cloned into a small voice pool. Impact and whizz sounds play from it at the right world position. Raise its Min Distance to make these sounds louder at range. |
+| Voices | How many of those sounds can overlap (default 6). A 7th overlapping sound cuts off the oldest. |
+| Surface Impact Sounds | Random clip played where a bullet hits something on Effect Layers. |
+| Whizz-By Sounds | Simulated mode only. Played once when **someone else's** bullet passes within Whizz Radius of your head, at the closest point it came to you. You never hear your own bullets whizz. |
+| Whizz Radius | Distance from your head that counts as a near miss (default 2.5 m). |
+
+Clips to start from ship in `Runtime/Audio/BulletWhizzes`, `Runtime/Audio/HitEffects` and `Runtime/Audio/Placeholder Bullet SFX`.
 
 ### Ammo type
 
@@ -117,6 +166,17 @@ Add a `UCS_HitEffectsPool` component to a GameObject in your scene (see `HitSpar
 
 Drag your AudioClip assets into FireSound, EmptyFireSound, magpullSound, maginsertSound, slideBackSound, slideForwardSound. AudioSources (`Barrel Audio`, `Mechanics Audio`) are already wired in both prefabs.
 
+Both AudioSources are 3D and carry a **VRC Spatial Audio Source** with *Use AudioSource Volume Curve* on, so the Unity falloff you set is exactly what players hear in VRChat:
+
+| AudioSource | Falloff in the prefabs | Tune with |
+|---|---|---|
+| Barrel Audio (gunshots) | Logarithmic: full volume to 2 m, very quiet by a few hundred meters, effectively silent past 400 m | Min / Max Distance |
+| Mechanics Audio (reloads, slide, mag) | Linear: silent past 12 m | Max Distance |
+
+> If you build your own gun, keep these AudioSources at **Spatial Blend 1**. A 2D source ignores distance completely, so every player in the instance hears it at full volume.
+
+**Speed Of Sound** (default 343 m/s) delays the gunshot for listeners by distance divided by this speed, so a distant shot arrives late, after the bullet's impact or whizz if the bullet is supersonic. The shooter and anyone within about 7 m hear it instantly. Set it to 0 to make gunshots instant for everyone.
+
 ### Haptic Feedback
 
 Turn on for VR controller rumble on each shot.
@@ -144,6 +204,8 @@ These *look* wired because the prefab filled them in, but the value stops being 
 ### Desktop reload compatibility
 
 `UCS_ComplexGun` has a built-in desktop-friendly reload path (no PhysBone hand-tracking needed): `desktopReloadCompatibility` (on by default) lets a desktop player press a key (default **Q**, `desktopReloadKey`) to trigger a simulated mag-swap and slide-rack sequence, timed by `desktopSlideAnimDuration` and `desktopMagEjectDuration`. VR players ignore this and use the physical PhysBone flow instead.
+
+Desktop players see the gun's ammo and a **Q Reload** prompt in the bottom-right of the HUD while holding it (see [Health System Setup](Health-System-Setup#step-3--health-bar-and-ammo-ui)). The prompt's key is fixed text, so if you change `desktopReloadKey`, also edit the `Key` text under `AmmoPanel` in `HealthSystem.prefab`.
 
 ---
 
@@ -307,7 +369,12 @@ Desktop players do the same conceptual steps but trigger them by pressing the re
 | Full auto | Fire Mode → Auto |
 | 3-round burst | Fire Mode → Burst, Burst Count = 3 |
 | Shotgun spread | Enable Shotgun Mode, set Pellets Per Shot |
-| Projectile bullets instead of hitscan | Disable Raycast, enable Use Projectiles, assign a Projectile Manager |
+| Bullet travel time and drop | Bullet Mode → Simulated Projectile, set Muzzle Velocity (see [Bullet mode](#bullet-mode)) |
+| Tracers | Simulated Projectile + a `BulletTracer` LineRenderer; Tracer Every Nth Round for how many |
+| Physical projectiles (grenades, rockets) | Bullet Mode → Rigidbody Projectile, assign a Projectile Manager |
+| Hear distant gunshots late | Speed Of Sound (default 343, 0 = instant) |
+| Gunshots or reloads heard too far away | Lower Max Distance on Barrel Audio / Mechanics Audio |
+| Headshots do extra damage | Damage Multiplier on the head hitbox (see [Health System Setup](Health-System-Setup)) |
 | VR controller rumble | Enable Haptic Feedback |
 | Gun resets ammo when dropped | Enable Refill Ammo On Disable (on `UCS_MagFedGun`) |
 
