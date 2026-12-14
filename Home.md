@@ -21,6 +21,14 @@ New to UCS? Start here, in order:
 1. [Getting Started](Getting-Started) — install the package and drop in the core combat prefab.
 2. [Health System Setup](Health-System-Setup) — set up player health, hitboxes, teams, death handling, damage feedback, and the health bar and ammo UI.
 3. [Gun Setup](Gun-Setup) — configure the included G17 (one-handed) and M4 (two-handed) gun prefabs, choose a bullet mode, or build your own.
+   - [Arcade Gun Setup](Arcade-Gun-Setup): the simpler arcade versions, reloaded by a key, a VR gesture or automatically.
+
+## Guides
+
+- [Spawners and Pools](Spawners-and-Pools): the Gun Spawner menu, dispensers, return bin, pool item rules and item icons.
+- [Ammo System](Ammo-System): reserve ammo per player, how mags fill and refund, starting ammo, and the Unlimited Ammo testing toggle.
+- [Stow Hotbar](Stow-Hotbar): the desktop HUD strip showing what is in the player's stow points.
+- [Check Setup](Check-Setup): a window that lists what is missing or miswired in your scene, guns included.
 
 ## Script Reference
 

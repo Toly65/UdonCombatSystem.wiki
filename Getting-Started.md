@@ -16,7 +16,7 @@ In the Project window, find `Packages/UdonCombatSystem/Prefabs/Combat System Set
 This prefab bundles the shared scaffolding that the rest of the system hangs off of, including:
 
 - **Visual / attachment points** — bone-tracking sockets used to hold and stow equipment on the player.
-- **PlayerStowSphere objects** — pickup/stow zones (this relies on the companion [Udon Stow System](https://github.com/Toly65/Udon-Stow-System)).
+- **PlayerStowSphere objects** — pickup/stow zones (this relies on the companion [Udon Stow System](https://github.com/Toly65/Udon-Stow-System)), with the [Stow Hotbar](Stow-Hotbar) for desktop players.
 - **DesktopPoller** — helper that keeps desktop (non-VR) players working correctly with the rest of the system.
 
 > Everything in this prefab is pre-wired. You generally don't need to open it up or reconfigure anything inside it — just make sure it's present in your scene.
@@ -31,8 +31,14 @@ Combat needs someone to shoot at. Head to [Health System Setup](Health-System-Se
 
 Once players can take damage, add weapons. Head to [Gun Setup](Gun-Setup) to drag in the included G17 (pistol, one-handed) or M4 (rifle, two-handed) prefabs and configure fire mode, damage, and hit effects.
 
+## Step 5: Check your setup
+
+Run **Tools > UCS > Check Setup** at any point. It lists anything missing or miswired in the scene, guns and stow points included. See [Check Setup](Check-Setup).
+
 ## Where to go next
 
 - [Health System Setup](Health-System-Setup)
 - [Gun Setup](Gun-Setup)
+- [Spawners and Pools](Spawners-and-Pools): hand guns and grenades to players.
+- [Stow Hotbar](Stow-Hotbar): the stow HUD for desktop players.
 - If something needs deeper customization, see the [Script Reference](Home#script-reference) pages.

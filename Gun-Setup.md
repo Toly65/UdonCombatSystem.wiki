@@ -9,7 +9,7 @@ UCS ships two gun prefabs, both built on `UCS_ComplexGun` — a Boneworks/Bonela
 | **G17 setup** (`Prefabs/Guns/G17 setup.prefab`) | One-handed | Pistols |
 | **M4 setup** (`Prefabs/Guns/M4 setup.prefab`) | Two-handed | Rifles |
 
-There's also `UCS_ArcadeGun`, described at the bottom — **it is currently a stub and not functional**, so don't build around it yet.
+Want a simpler gun with a one-step reload (key, VR gesture or automatic) and no physical magazine? Use the arcade prefabs instead: see [Arcade Gun Setup](Arcade-Gun-Setup).
 
 For developer-level detail on every script mentioned here, see [Script Reference: Guns](Script-Reference-Guns) and [Script Reference: Magazines](Script-Reference-Magazines).
 
@@ -99,9 +99,9 @@ The **Bullet Settings** section has a **Bullet Mode** dropdown that decides how 
 
 | Bullet Mode | How it behaves | Cost |
 |---|---|---|
-| **Raycast (hitscan)** | Instant hit along the barrel. No travel time, no drop. The default on the shipped prefabs. | Cheapest: two raycasts per shot, then nothing. |
-| **Simulated Projectile** | Real ballistics without physics objects: travel time, bullet drop, optional tracers, bullet whizz-by sounds. Each bullet is stepped with one raycast per frame, so fast bullets cannot pass through thin walls. | One small loop per bullet per frame while it is in flight; nothing when no bullets are flying. |
-| **Rigidbody Projectile** | Spawns a pooled projectile GameObject with a Rigidbody from a `UCS_ProjectileManager`. Use it for things that should behave like physical objects (grenades, rockets). | Highest: a GameObject per projectile, physics simulation and collision callbacks. |
+| **Raycast (hitscan)** | Instant hit along the barrel. No travel time, no drop. Use for lasers, energy beams and hitscan arcade guns. | Cheapest: two raycasts per shot, then nothing. |
+| **Simulated Projectile** | Real ballistics without physics objects: travel time, bullet drop, optional tracers, bullet whizz-by sounds. The default on the shipped M4 and G17 prefabs, and the right choice for any real firearm. Each bullet is stepped with one raycast per frame, so fast bullets cannot pass through thin walls. | One small loop per bullet per frame while it is in flight; nothing when no bullets are flying. |
+| **Rigidbody Projectile** | Spawns a pooled projectile GameObject with a Rigidbody from a `UCS_ProjectileManager`. Use it for slow, visible, physical projectiles (grenade launchers, rockets, missiles, bolts). | Highest: a GameObject per projectile, physics simulation and collision callbacks. |
 | None | Fires no bullet; animation, audio and haptics still play. | |
 
 > The dropdown is backed by the older `Raycast` / `UseProjectiles` checkboxes plus a new `SimulatedProjectiles` one, so existing guns keep their mode when you update.
@@ -279,17 +279,14 @@ Fire Cycle length is **not** tied to Rounds Per Minute. Author it at whatever le
 
 ### 6d — Generating the animator
 
-The [UCS Animator Creator Tool](https://github.com/Toly65/UCS-animator-creator-Tool) wires the states, transitions and parameters for you.
-
-**Install:** it depends on [Animator As Code v1](https://github.com/hai-vr/av3-animator-as-code) — add Hai's VPM listing to VCC/ALCOM ([docs.hai-vr.dev/docs/products/listing](https://docs.hai-vr.dev/docs/products/listing)) and add the Animator As Code package to your project, then drop the tool's `Editor` folder into your project. Without AAC the editor script won't compile.
+The **Gun Animator Generator** ships with the package and wires the states, transitions and parameters for you. It needs nothing else installed.
 
 **Run it:**
 
-1. `Tools > Gun Slide > Animator Generator`.
-2. Select your gun's animator object in the Hierarchy and press **Populate From Selected GameObject** to fill Gun Animator and Animator Root. (Or assign them by hand.)
-3. Assign an **Asset Container** — the asset the generated clips and state machines are written into. Leave it empty to let AAC choose.
-4. Assign your clips from the table above.
-5. Tick the options that apply:
+1. `Tools > UCS > Gun Animator Generator`.
+2. Select your gun's animator object in the Hierarchy and press **Use Selected GameObject** to fill Gun Animator. (Or assign it by hand.) The Animator needs an AnimatorController asset; the generated layers are stored inside it.
+3. Assign your clips from the table above.
+4. Tick the options that apply:
 
 | Option | Tick it when |
 |---|---|
@@ -297,7 +294,7 @@ The [UCS Animator Creator Tool](https://github.com/Toly65/UCS-animator-creator-T
 | **Manual Lock Only** | The slide latches only when the player racks it, never on the last round (G3). Hides the Fire Cycle Lock field. |
 | **Include Charge Handle Grab Layer** | The handle pivots out when grabbed (G3). |
 
-6. **Generate.**
+5. **Generate.** Running it again replaces the generated layers, including ones made by the old UCS Animator Creator Tool. Hand edits to those layers are lost; other layers are left alone.
 
 ### 6e — What gets generated
 
@@ -340,9 +337,9 @@ On the M4 prefab this maps onto **Primary Grip / Primary Grip point** (main hand
 
 ---
 
-## UCS_ArcadeGun (not yet functional)
+## UCS_ArcadeGun
 
-`UCS_ArcadeGun` is meant to be a simpler pick-up-and-shoot gun with automatic reload (no physical magazine handling) but **as of this writing it is a stub** — it only overrides the reload animation call and otherwise falls through to `UCS_MagFedGun`/`UCS_BaseGun` behaviour. There is no dedicated Arcade prefab. Don't build a world around it yet; use `UCS_ComplexGun` (G17/M4) for anything you plan to ship.
+`UCS_ArcadeGun` is the simpler alternative: a one-step reload by desktop key, VR point-down/up gesture, or automatically when empty, with no physical magazine. It ships as `G17 Arcade setup` and `M4 Arcade setup`. See [Arcade Gun Setup](Arcade-Gun-Setup).
 
 ---
 

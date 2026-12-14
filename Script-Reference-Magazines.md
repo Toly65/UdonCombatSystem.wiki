@@ -31,7 +31,7 @@ When a magazine is ejected (`UCS_MagSocket.EjectMag()`), the gun's remaining `Cu
 
 ### Ammo Inventory
 
-`UCS_AmmoInventory` is an optional persistent ammo store keyed by type ID string. `UCS_MagBelt.OnMagPickedUpFromBelt` fills a preview mag from the inventory (and consumes that amount) when the player grabs it; `UCS_MagPool.ReturnMagToPool(UCS_Mag)` deposits a mag's remaining ammo back into the inventory if one is configured. `UCS_MagInventory` is an empty subclass of `UCS_AmmoInventory` — same behaviour, just a distinct type name for use where a semantically-named field is clearer.
+`UCS_AmmoInventory` is an optional per-player reserve keyed by type ID string. `UCS_MagBelt.OnMagPickedUpFromBelt` fills a preview mag from the inventory (and consumes that amount) when the player grabs it; `UCS_MagSocket` spawns reload mags through `UCS_MagPool.AcquireMagWithInventory`; ejected mags, mags returned to the belt and `UCS_MagPool.ReturnMagToPool(UCS_Mag)` deposit their remaining rounds back. See [Ammo System](Ammo-System) for setup, the full flow and the testing toggle. `UCS_MagInventory` is an empty subclass of `UCS_AmmoInventory` — same behaviour, just a distinct type name for use where a semantically-named field is clearer.
 
 ---
 
@@ -91,9 +91,9 @@ Manages a fixed set of pre-instantiated `UCS_Mag` children (found by scanning `t
 | Method | Description |
 |---|---|
 | `GetMagTypeId()` / `GetMaxAmmo()` | Pool definition accessors. |
-| `AcquireFullMag(VRCPlayerApi owner)` | Spawns a fully-loaded magazine, owned by `owner` if given. This is what `UCS_MagSocket`/`UCS_MagBelt` call — the "prefill from inventory" concept has been removed; mags always spawn full. |
+| `AcquireFullMag(VRCPlayerApi owner)` | Spawns a fully-loaded magazine, owned by `owner` if given. Used when the pool has no `ammoInventory`, and by dispensers in VR. |
 | `AcquireMag()` | Convenience wrapper for `AcquireFullMag(null)`. |
-| `AcquireMagWithInventory()` | Spawns a magazine whose ammo is drawn from `ammoInventory` (capped at `maxAmmo`, capped at what's available). |
+| `AcquireMagWithInventory(VRCPlayerApi owner)` | Spawns a magazine whose ammo is drawn from `ammoInventory` (capped at `maxAmmo` and at what's available). Returns null when the reserve is empty. `UCS_MagSocket` uses this whenever the pool has an inventory. |
 | `AcquireMagWithAmmo(int)` | Spawns a magazine with a specific ammo count. |
 | `FindActiveMagById(int)` | Locates a currently-in-use mag by its assigned `magId` (used to resolve synced state across clients). |
 | `FindActiveMagNear(Vector3, float)` | Locates a currently-in-use mag near a world position (fallback resolution path). |
@@ -166,14 +166,24 @@ Sits on a mag's pickup root. Bridges `VRC_Pickup` events to `UCS_Mag` state, and
 
 **File**: `Runtime/Scripts/Guns/MagFed/Mags/UCS_AmmoInventory.cs`
 
-Persistent ammo store keyed by an arbitrary type ID string, backed by parallel arrays (`ammoTypeIds`, `ammoCounts`) that grow dynamically as new type IDs are used. Includes a simple dirty-flag system for downstream systems (e.g. a UI) that want to know when to refresh, though nothing in the base package currently consumes it besides internal bookkeeping.
+Local (unsynced) ammo reserve keyed by an arbitrary type ID string, backed by parallel arrays (`ammoTypeIds`, `ammoCounts`) that grow as new type IDs are used. The serialized arrays are the starting counts. Includes a simple dirty-flag system for downstream systems (e.g. a UI) that want to know when to refresh. Setup and usage: [Ammo System](Ammo-System).
+
+| Field | Type | Description |
+|---|---|---|
+| `ammoTypeIds` / `ammoCounts` | string[] / int[] | Starting reserve per type. Filled by the inspector's **Prefill From Scene Mag Pools** button, or by hand. |
+| `unlimitedAmmo` | bool | Testing bypass: every type reports `UnlimitedAmmoCount` (9999), consumes succeed without changing counts, and deposits are ignored. |
+| `unlimitedAmmoToggleKey` | KeyCode | Optional desktop hotkey that toggles `unlimitedAmmo`. `None` disables it. |
+| `prefillMagsPerType` | int | Full mags per type written by **Prefill From Scene Mag Pools** (default 5). |
 
 | Method | Description |
 |---|---|
-| `GetAmmoCount(ammoTypeId)` | Returns the current count for a type (0 if unknown). |
+| `GetAmmoCount(ammoTypeId)` | Returns the current count for a type (0 if unknown, 9999 while unlimited). |
 | `SetAmmoCount(ammoTypeId, count)` | Sets the count directly, clamped to ≥ 0, and marks it dirty. |
-| `AddAmmo(ammoTypeId, amount)` | Adds to the count (creates the type slot if needed). |
-| `ConsumeAmmo(ammoTypeId, amount)` | Subtracts if enough is available; returns false and makes no change otherwise. |
+| `AddAmmo(ammoTypeId, amount)` | Adds to the count (creates the type slot if needed). Ignored while unlimited. |
+| `ConsumeAmmo(ammoTypeId, amount)` | Subtracts if enough is available; returns false and makes no change otherwise. Always succeeds without subtracting while unlimited. |
+| `IsUnlimitedAmmo()` / `SetUnlimitedAmmo(bool)` | Read or set the testing bypass. Changing it marks every type dirty. |
+| `_ToggleUnlimitedAmmo()` / `_EnableUnlimitedAmmo()` / `_DisableUnlimitedAmmo()` | Event wrappers for UI Buttons and `SendCustomEvent`. |
+| `_ResetToStartingAmmo()` | Restores every type to the counts captured at `Start`. |
 | `MarkAmmoCountDirty(ammoTypeId)` / `IsAmmoCountDirty(ammoTypeId)` / `IsInventoryDirty()` / `GetDirtyVersion()` / `ClearDirtyFlags()` | Change-tracking helpers. |
 
 `UCS_MagInventory` (`Runtime/Scripts/Guns/MagFed/Complex/UCS_MagInventory.cs`) is an empty subclass of this class with no additional members — use it interchangeably where a more specific type name is preferred.

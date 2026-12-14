@@ -10,7 +10,7 @@
 UdonSharpBehaviour
   └── UCS_BaseGun                  (feed-agnostic firing core: fire modes, raycast/simulated/rigidbody bullets, bullet audio, haptics, animation hooks)
         └── UCS_MagFedGun          (detachable box-magazine feed model: MagazineSize, whole-mag reload)
-              ├── UCS_ArcadeGun    (stub — reload animation override only, not yet functional)
+              ├── UCS_ArcadeGun    (single-stage reload: desktop key, VR gesture or auto)
               └── UCS_ComplexGun   (physical slide + mag socket, VR-physical reload)
 
 UdonSharpBehaviour
@@ -395,20 +395,55 @@ Detachable box-magazine feed model. Sits between the feed-agnostic firing core a
 | `InitializeAmmoState()` | Override — pre-fills `CurrentAmmo` to max capacity if it wasn't already set, then calls the base implementation to derive chamber state. |
 | `InsertMagazine()` / `PullMagazine()` | Protected. Play the configured mag-insert/mag-pull sounds on `magazineAudioSource`. |
 | `CompleteReload()` | Override — for a non-infinite magazine, refills `CurrentAmmo` to max, sets chamber loaded/empty accordingly via network event, clears `isReloading`, takes ownership if needed, and resyncs. |
-| `ReloadGun()` | Override — plays the pull sound, then schedules `InsertMagazine` at `ReloadTime / 2` and `CompleteReload` at `ReloadTime`. This is the "instant swap" reload used by `UCS_ArcadeGun`; `UCS_ComplexGun` overrides `ReloadGun`/`CompleteReload` again to require the physical mag socket flow instead. |
+| `ReloadGun()` | Override — plays the pull sound, then schedules `InsertMagazine` at `ReloadTime / 2` and `CompleteReload` at `ReloadTime`. `UCS_ArcadeGun` replaces it with a networked version (sounds on every client); `UCS_ComplexGun` overrides `ReloadGun`/`CompleteReload` again to require the physical mag socket flow instead. |
 | `OnDisable()` | Unity lifecycle — applies `refillAmmoOnDisable`. |
 
 ---
 
 ### UCS_ArcadeGun
 
-**File**: `Runtime/Scripts/Guns/MagFed/Arcade/UCS_ArcadeGun.cs` | **Inherits**: `UCS_MagFedGun`
+**File**: `Runtime/Scripts/Guns/MagFed/Arcade/UCS_ArcadeGun.cs` | **Inherits**: `UCS_MagFedGun` | **Sync**: `Manual` | **Editor**: `Editor/UCS_ArcadeGunEditor.cs`
 
-> **Stub — not yet functional.** Per the package README this is meant to become a simpler pick-up-and-shoot gun with automatic (non-physical) reload. Currently it only adds a `reloadAnimation` field and plays it via `GunAnimator.Play()` before calling the base `ReloadGun()`. No dedicated prefab ships for it yet.
+Mag-fed gun with a single-stage reload and no physical magazine. Setup guide: [Arcade Gun Setup](Arcade-Gun-Setup). Prefabs: `Prefabs/Guns/G17 Arcade setup.prefab`, `Prefabs/Guns/M4 Arcade setup.prefab`.
+
+#### Additional Inspector Fields
 
 | Field | Type | Description |
 |---|---|---|
-| `reloadAnimation` | AnimationClip | Animation played when `ReloadGun()` is called |
+| `reloadAnimation` | AnimationClip | Optional. Played on every client via `GunAnimator.Play(clip.name)` when a reload starts, so the Animator needs a state with that name |
+| `gunPickup` | VRC_Pickup | The pickup holding the gun (Primary Grip). Ownership and "is the local player holding it" checks use it. Auto-found in children if null |
+| `desktopReloadKeyEnabled` | bool | Desktop players can reload with `desktopReloadKey` |
+| `desktopReloadKey` | KeyCode | Default `Q` |
+| `vrReloadGesture` | `UCS_ArcadeReloadGesture` | `None`, `PointDown`, `PointUp` or `PointUpOrDown` |
+| `gestureReference` | Transform | Forward axis = barrel direction, normally the MuzzlePoint. Falls back to the gun transform |
+| `gestureAngle` | float | Degrees from straight down/up that still count as the gesture (default 30) |
+| `gestureHoldTime` | float | Seconds the pose must be held before reloading (default 0.2) |
+
+Automatic reload on empty is the base `AutoReload` field.
+
+#### Public Methods
+
+| Method | Description |
+|---|---|
+| `RequestReload()` | Starts a reload for the local owner. Ignored when not the owner, already reloading, `InfiniteMagazine`, or the magazine is full. Callable from UI buttons or other behaviours |
+| `ReloadGun()` | Override. Serializes `isReloading`, sends `NetworkedReloadStarted` to all, and schedules `CompleteReload` after `ReloadTime` |
+| `NetworkedReloadStarted()` | All clients: mag-pull sound, mag-insert sound at `ReloadTime / 2`, optional `reloadAnimation` |
+| `CompleteReload()` | Override. Skipped unless the local player is the owner and a reload is running, then refills through `UCS_MagFedGun.CompleteReload()` |
+| `Pickup()` / `Drop()` | Overrides. Start/stop the local input loop |
+
+#### Input loop
+
+`_PollReloadInput` is a self-rescheduling one-frame delayed event that only runs while the local player holds the gun. It is started on pickup (one frame later, so ownership has landed) and on `OnOwnershipTransferred`, and stops itself when the gun is dropped or changes hands. VR players run the gesture check, desktop players the key check. The gesture fires once per entry into the pose.
+
+#### Animator Parameters
+
+| Parameter | Type | Written by |
+|---|---|---|
+| `IsFiring` | Trigger | `UCS_BaseGun.FireGun()` on every client, for every shot but the last |
+| `IsFiringLock` | Bool | Set true by `FireGun()` on the last round. Cleared on every client when the reload completes: `SetChamberLoaded` (network event) calls the overridden `UpdateBulletVisibility(true)` |
+| `BulletVisible` | Bool | `UpdateBulletVisibility`. Only written if the parameter exists |
+
+`IsFiringLock` and `BulletVisible` are only written when the Animator has them, so a controller without them logs no warnings.
 
 ---
 
