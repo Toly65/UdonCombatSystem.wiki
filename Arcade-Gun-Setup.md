@@ -8,7 +8,7 @@ Use the arcade gun when you want guns that are quick to learn, for casual worlds
 |---|---|---|
 | Reload | One step: key, VR gesture or automatic | Eject mag, grab a new one, insert, rack the slide |
 | Magazines | None. The gun refills itself | Physical, pooled, synced |
-| Animator | Fire and fire-to-empty | Slide, charging handle, fire cycle, bullet |
+| Animator | Clip slots in the gun's inspector (no state machine to build) | Slide, charging handle, fire cycle, bullet |
 | Ammo reserve | Unlimited (`UCS_AmmoInventory` is not used) | Optional, through `UCS_AmmoInventory` |
 
 ---
@@ -34,7 +34,7 @@ They are the complex G17 and M4 with the magazine pool, magazine socket and slid
 G17 Arcade setup
 └── Glock 17 Arcade          UCS_ArcadeGun (all settings live here), StowableManager
     ├── Primary Grip         VRC_Pickup, VRCObjectSync, UCS_PickupEventTransferer
-    │   ├── Gun+animator     Animator (G17 Arcade.controller), the mesh
+    │   ├── Gun+animator     Animator (G17 Arcade Animator), the mesh
     │   ├── MuzzlePoint      barrel direction, also the VR gesture reference
     │   └── Mechanics Audio
     ├── BulletTracer
@@ -48,7 +48,7 @@ M4 Arcade setup
 └── M4 mod 18 Arcade         UCS_ArcadeGun, StowableManager
     ├── Primary Grip         VRC_Pickup, UCS_PickupEventTransferer (targets the gun, has TwoHandedManager set)
     │   ├── Secondary grip   UCS_FrontGripScript
-    │   └── Gun+animator     Animator (M4 Arcade.controller), MuzzlePoint, TwoHandedManager
+    │   └── Gun+animator     Animator (M4 Arcade Animator), MuzzlePoint, TwoHandedManager
     ├── BulletTracer
     └── BulletAudio
 ```
@@ -119,43 +119,74 @@ Holding the pose reloads once. The player has to point the gun out of the pose a
 
 ## Step 5: Animations
 
-The arcade animator only needs two animations:
+You never build or edit a state machine for an arcade gun. Every arcade gun uses the same template animator (`Runtime/Guns/Arcade/UCS_ArcadeTemplate.controller`) through its own small **override** asset, and you fill in four clip slots in the gun's inspector.
 
-| Clip | Plays when | Typical content |
+### The clips
+
+| Slot | Plays when | Typical content |
 |---|---|---|
-| **Fire** | Every shot except the last | Slide or bolt goes back and returns, hammer drops, short recoil. Should be shorter than the time between shots. |
-| **Fire to empty** | The last round in the magazine | Slide or bolt goes back and **stays back**. Holds until the reload finishes. |
+| **Idle** | At rest | Slide or bolt forward. One frame is enough. |
+| **Fire** | Every shot except the last | Slide or bolt goes back and returns, hammer drops, short recoil. Keep it shorter than the time between shots. |
+| **Fire Empty** | The last round in the magazine | Slide or bolt goes back and **stays back** until the reload starts. |
+| **Reload** | Once per reload, on every player | Optional. Mag out, new mag in, slide or charging handle released. Leave empty for no reload animation. |
+| **Reload (Left Hand)** | Instead of **Reload** when a VR player holds the gun in their left hand | Optional. Usually a mirrored copy of **Reload** (see below). Empty = the left hand plays the normal **Reload** clip. |
 
-Plus a one-frame **idle** pose (slide forward) for the rest state.
+The **Reload** clips are stretched or squeezed to fill **Reload Time**, so you can author it at any length and change the reload time later without re-timing the clip. The inspector shows the playback speed it will use.
 
-### Parameters the script writes
+### Setting it up
 
-| Parameter | Type | Meaning |
+1. Select the gun root and scroll to **Arcade Animations** at the bottom of the inspector.
+2. If the gun is not using an arcade animator yet, click **Create Arcade Animator** and pick where to save it. It is assigned to the gun's Animator for you. When the gun had a complex-gun controller, clips are borrowed from states with matching names (`FireCycle`, `FireCycleLock`, `SlideForward`), so a converted G17 or M4 starts with Idle, Fire and Fire Empty already filled.
+3. Drag your clips into the **Idle**, **Fire**, **Fire Empty** and **Reload** slots.
+4. Click **Create Mirrored** next to **Reload (Left Hand)** to save a left-hand copy of your reload and assign it.
+
+### Left-handed players
+
+A reload that tilts the gun toward the player's chest looks right in the right hand and wrong in the left. The gun knows which hand is holding it: when a VR player reloads with the gun in their left hand, every player sees the **Reload (Left Hand)** clip instead. Desktop players always hold in the right hand. On a two-handed gun the hand on the **Primary Grip** counts.
+
+**Create Mirrored** flips the reload across the gun's centre line (position X and rotation Y/Z of every animated part). That is right for anything on the centre line: the gun's tilt, the magazine, the slide, a charging handle. A part that sits off to one side and moves sideways (a side-mounted lever pushed outward) ends up mirrored to the other side, so touch it up in the left clip, or don't move it sideways. Both clips must be the same length.
+
+That's it. Guns that share the same animations can share one animator asset.
+
+### Examples to copy
+
+Both example prefabs ship with a full set of clips, including a reload. Use them as a reference when animating your own gun, or duplicate their animator asset as a starting point.
+
+| Gun | Animator asset | Reload clip |
+|---|---|---|
+| G17 | `Runtime/Guns/G17/G17 Arcade Animator.overrideController` | `Runtime/Guns/G17/Reload.anim`: gun tilts, mag drops out and a new one is pushed in, slide release drops the slide. `Reload Left.anim` is its mirrored copy. |
+| M4 | `Runtime/Guns/M4/M4 Arcade Animator.overrideController` | `Runtime/Guns/M4/Reload.anim`: gun tilts, mag drops out and a new one is pushed in, charging handle is pulled and released. `Reload Left.anim` is its mirrored copy. |
+
+### Authoring tips
+
+- Animate the parts under the Animator (mesh root, magazine, slide), never the Animator object itself or anything above it: the pickup and the two-handed grip move those.
+- The template uses **Write Defaults**, so anything a clip doesn't animate goes back to its prefab pose. Every clip only needs the parts it moves.
+- Start the **Reload** clip from the slide-locked pose and end it at rest. The animator blends into it over 0.15 s, so a reload from a half-full magazine still looks smooth.
+- Keep **Fire** short. A new shot restarts it, so at high fire rates only the start of the clip is seen.
+
+### What the template does (for reference)
+
+```
+Idle        --IsFiring-->      Fire
+Idle        --IsFiringLock-->  Fire Empty
+Fire        --IsFiring-->      Fire          (restart on fast fire)
+Fire        --IsFiringLock-->  Fire Empty
+Fire        --end of clip-->   Idle
+Fire Empty  --!IsFiringLock--> Idle
+any of the above --IsReloading, !LeftHanded--> Reload       (0.15 s blend, speed = ReloadSpeed)
+any of the above --IsReloading, LeftHanded-->  Reload Left  (same)
+Reload / Reload Left --!IsReloading--> Idle                  (0.1 s blend)
+```
+
+| Parameter | Type | Set by the script |
 |---|---|---|
 | `IsFiring` | Trigger | One shot fired. |
-| `IsFiringLock` | Bool | The last round was fired. True until the reload completes, on every player. |
-| `BulletVisible` | Bool | Optional. True while a round is chambered. Only set if the parameter exists. |
+| `IsFiringLock` | Bool | The last round was fired. True until the reload completes. |
+| `IsReloading` | Bool | True for the length of the reload, on every player (late joiners included). |
+| `ReloadSpeed` | Float | Reload clip length divided by **Reload Time**. |
+| `LeftHanded` | Bool | Set with `IsReloading`: true when the holder has the gun in their left hand. |
 
-### Building the controller
-
-The easiest route is to duplicate `Runtime/Guns/G17/G17 Arcade.controller` (or `M4 Arcade.controller`) and swap the clips. The **FireCycleLayer** is laid out like this:
-
-```
-FireIdle   --IsFiring-->       FireCycle   (Fire clip)
-FireIdle   --IsFiringLock-->   FireEmpty   (fire-to-empty clip)
-FireCycle  --IsFiringLock-->   FireEmpty
-FireCycle  --IsFiring-->       FireCycle   (restart on fast fire)
-FireCycle  --exit time 1, !IsFiringLock--> FireIdle
-FireEmpty  --!IsFiringLock-->  FireIdle
-```
-
-All transitions have zero duration, and only the return from **FireCycle** uses exit time. The G17 controller also keeps a **BulletLayer** (shows and hides the chambered round), and the M4 keeps a **ChargeHandleLayer** (holds the charging handle in place). Both are optional.
-
-If you already have complex-gun clips, reuse them: on the G17 the arcade controller uses `Fire.anim`, `FireLock.anim` and `SlideForward.anim`; on the M4 it uses `Fire.anim`, `SlideRear.anim` and `slideForward.anim`.
-
-### Optional reload animation
-
-**Reload Animation** (Animation Settings) is an optional clip played on every player when a reload starts. The Animator must have a state with the **same name as the clip**. Leave it empty if your gun only has fire and fire-to-empty animations.
+If you really need your own controller (extra layers, blend trees), give it these parameter names. Each one is optional: the script only writes the parameters your controller has.
 
 ---
 
@@ -176,6 +207,6 @@ If you already have complex-gun clips, reuse them: on the G17 the arcade control
 - **Ammo reserve and dispensers.** Arcade reloads are unlimited. `UCS_AmmoInventory`, the mag belt and `UCS_AmmoDispenser` only work with complex guns.
 - **Dropping mid-reload.** The reload still finishes for the player who started it.
 - **Desktop and VR in one lobby.** Each player gets their own input: desktop players get the key, VR players get the gesture. Both can use Auto Reload.
-- **Converting a complex gun.** Duplicate the prefab, remove the mag pool, `MagazineSocket`, `MagazinePickupAnchor` and the slide PhysBone objects, replace `UCS_ComplexGun` with `UCS_ArcadeGun`, point the Primary Grip's `UCS_PickupEventTransferer` at the new script, and give the Animator an arcade controller (Step 5). The arcade prefabs were made this way.
+- **Converting a complex gun.** Duplicate the prefab, remove the mag pool, `MagazineSocket`, `MagazinePickupAnchor` and the slide PhysBone objects, replace `UCS_ComplexGun` with `UCS_ArcadeGun`, point the Primary Grip's `UCS_PickupEventTransferer` at the new script, and click **Create Arcade Animator** (Step 5). The arcade prefabs were made this way.
 
 For script-level detail see [Script Reference: Guns](Script-Reference-Guns#ucs_arcadegun).

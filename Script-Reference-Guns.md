@@ -410,7 +410,6 @@ Mag-fed gun with a single-stage reload and no physical magazine. Setup guide: [A
 
 | Field | Type | Description |
 |---|---|---|
-| `reloadAnimation` | AnimationClip | Optional. Played on every client via `GunAnimator.Play(clip.name)` when a reload starts, so the Animator needs a state with that name |
 | `gunPickup` | VRC_Pickup | The pickup holding the gun (Primary Grip). Ownership and "is the local player holding it" checks use it. Auto-found in children if null |
 | `desktopReloadKeyEnabled` | bool | Desktop players can reload with `desktopReloadKey` |
 | `desktopReloadKey` | KeyCode | Default `Q` |
@@ -418,6 +417,7 @@ Mag-fed gun with a single-stage reload and no physical magazine. Setup guide: [A
 | `gestureReference` | Transform | Forward axis = barrel direction, normally the MuzzlePoint. Falls back to the gun transform |
 | `gestureAngle` | float | Degrees from straight down/up that still count as the gesture (default 30) |
 | `gestureHoldTime` | float | Seconds the pose must be held before reloading (default 0.2) |
+| `reloadClipLength` | float | Hidden. Length of the Reload clip in the gun's arcade animator, kept up to date by the inspector. Used for `ReloadSpeed`; 0 means normal speed |
 
 Automatic reload on empty is the base `AutoReload` field.
 
@@ -427,7 +427,7 @@ Automatic reload on empty is the base `AutoReload` field.
 |---|---|
 | `RequestReload()` | Starts a reload for the local owner. Ignored when not the owner, already reloading, `InfiniteMagazine`, or the magazine is full. Callable from UI buttons or other behaviours |
 | `ReloadGun()` | Override. Serializes `isReloading`, sends `NetworkedReloadStarted` to all, and schedules `CompleteReload` after `ReloadTime` |
-| `NetworkedReloadStarted()` | All clients: mag-pull sound, mag-insert sound at `ReloadTime / 2`, optional `reloadAnimation` |
+| `NetworkedReloadStarted()` / `NetworkedReloadStartedLeft()` | All clients: mag-pull sound, mag-insert sound at `ReloadTime / 2`, sets `LeftHanded`, `ReloadSpeed` and `IsReloading`. The holder picks which one to send from `gunPickup.currentHand`, since other clients don't know the hand |
 | `CompleteReload()` | Override. Skipped unless the local player is the owner and a reload is running, then refills through `UCS_MagFedGun.CompleteReload()` |
 | `Pickup()` / `Drop()` | Overrides. Start/stop the local input loop |
 
@@ -441,9 +441,16 @@ Automatic reload on empty is the base `AutoReload` field.
 |---|---|---|
 | `IsFiring` | Trigger | `UCS_BaseGun.FireGun()` on every client, for every shot but the last |
 | `IsFiringLock` | Bool | Set true by `FireGun()` on the last round. Cleared on every client when the reload completes: `SetChamberLoaded` (network event) calls the overridden `UpdateBulletVisibility(true)` |
-| `BulletVisible` | Bool | `UpdateBulletVisibility`. Only written if the parameter exists |
+| `IsReloading` | Bool | Set true by `NetworkedReloadStarted`, false with `IsFiringLock`. `OnDeserialization` re-applies the synced `isReloading` for late joiners |
+| `ReloadSpeed` | Float | `reloadClipLength / ReloadTime`, set when a reload starts |
+| `LeftHanded` | Bool | Set when a reload starts: true if the holder's gun hand is the left. Late joiners default to right |
+| `BulletVisible` | Bool | `UpdateBulletVisibility` |
 
-`IsFiringLock` and `BulletVisible` are only written when the Animator has them, so a controller without them logs no warnings.
+Every parameter is only written when the Animator has it, so a controller without them logs no warnings.
+
+#### Arcade animator template
+
+`Runtime/Guns/Arcade/UCS_ArcadeTemplate.controller` holds the whole state machine (Idle, Fire, Fire Empty, Reload, Reload Left; Write Defaults on). Guns use an `AnimatorOverrideController` of it that replaces the placeholder clips (`Arcade Idle`, `Arcade Fire`, `Arcade Fire Empty`, `Arcade Reload`, `Arcade Reload Left`). An unset left slot is filled with the right-hand reload clip. `UCS_ArcadeGunEditor.BuildMirroredClip` makes the left clip by negating position X and rotation Y/Z. `UCS_ArcadeGunEditor` creates the override (**Create Arcade Animator**, borrowing clips from a previous controller by state name) and exposes the four slots. See [Arcade Gun Setup: Animations](Arcade-Gun-Setup#step-5-animations).
 
 ---
 
